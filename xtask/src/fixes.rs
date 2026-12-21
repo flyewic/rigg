@@ -23,6 +23,8 @@ struct FixRecipe {
     #[serde(default)]
     deps: Vec<String>,
     #[serde(default)]
+    saves: Vec<String>,
+    #[serde(default)]
     env: BTreeMap<String, String>,
     #[serde(default)]
     notes: Vec<String>,
@@ -109,6 +111,11 @@ pub(crate) fn run() -> Result<()> {
         for key in recipe.env.keys() {
             if key.is_empty() || key.contains('=') || key.contains('\0') {
                 violations.push(format!("{label}: invalid env key `{key}`"));
+            }
+        }
+        for save_path in &recipe.saves {
+            if save_path.trim().is_empty() || save_path.split(['/', '\\']).any(|seg| seg == "..") {
+                violations.push(format!("{label}: invalid save path `{save_path}`"));
             }
         }
         // Touch optional fields so dead_code never warns.

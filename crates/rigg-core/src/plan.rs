@@ -6,6 +6,7 @@ use std::fmt;
 use thiserror::Error;
 
 use crate::config::{CompanionConfig, Config, GameConfig, GamescopeConfig, Profile};
+use crate::saves::{PlannedSaveMount, append_pressure_vessel_rw, plan_save_mounts};
 
 /// Errors produced while planning a launch.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -114,6 +115,8 @@ pub struct PlanRequest {
     pub scope_id: Option<String>,
     /// Optional base directory used for default `WINEPREFIX` paths (`<dir>/<game>`).
     pub default_prefix_dir: Option<String>,
+    /// Optional base directory used for external savegame storage when `config.saves_dir` is unset.
+    pub default_saves_dir: Option<String>,
     /// Controls shorthand resolution and `umu-run` injection.
     pub launch_mode: LaunchMode,
     /// Optional explicit name used for the systemd scope slug instead of `command[0]`.
@@ -162,6 +165,12 @@ pub struct LaunchPlan {
     pub deps: Vec<String>,
     /// Auto-start companion processes launched alongside the main game.
     pub companions: Vec<PlannedCompanion>,
+    /// External savegame symlinks to ensure before launch.
+    pub save_mounts: Vec<PlannedSaveMount>,
+    /// Whether to run `ludusavi backup` automatically after the game exits.
+    pub save_backup: bool,
+    /// Game title passed to `ludusavi` for backup/restore.
+    pub ludusavi_name: Option<String>,
     /// Matched game key from `config.games`, if any.
     pub matched_game: Option<String>,
     /// Final ordered list of active profile names.
@@ -202,36 +211,24 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
         );
     }
 
-    let mut working_dir = None;
-    if let Some(game_name) = &matched_game
+    let working_dir = if let Some(game_name) = &matched_game
         && let Some(game) = config.games.get(game_name)
     {
-        apply_profile(
+        let (dir, next_cmd) = apply_matched_game(
+            config,
+            req,
+            game_name,
+            game,
             &mut effective,
-            &game.overrides,
-            &SettingSource::Game(game_name.clone()),
+            command_line,
+            is_direct_mode,
             &mut provenance,
-        );
-        working_dir = game.working_dir.clone().or_else(|| {
-            if is_direct_mode {
-                game.exe.as_deref().and_then(parent_dir)
-            } else {
-                None
-            }
-        });
-        if req.launch_mode != LaunchMode::SteamCompat {
-            command_line = apply_umu_runner(
-                config,
-                req,
-                game_name,
-                game,
-                &mut effective,
-                command_line,
-                is_direct_mode,
-                &mut provenance,
-            )?;
-        }
-    }
+        )?;
+        command_line = next_cmd;
+        dir
+    } else {
+        None
+    };
 
     for (key, value) in &req.extra_env {
         set_env_with_provenance(
@@ -247,6 +244,14 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
         .as_deref()
         .and_then(|name| config.games.get(name))
         .map_or_default(|game| plan_auto_companions(config, game, &effective));
+
+    let (save_mounts, save_backup, ludusavi_name) = resolve_save_settings(
+        config,
+        req.default_saves_dir.as_deref(),
+        matched_game.as_deref(),
+        &mut effective,
+        &mut provenance,
+    );
 
     let scope_label = req
         .scope_name_override
@@ -281,6 +286,9 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
         post_hooks: effective.post_hooks,
         deps: effective.deps,
         companions,
+        save_mounts,
+        save_backup,
+        ludusavi_name,
         matched_game,
         active_profiles,
         provenance: provenance.into_values().collect(),
@@ -387,6 +395,9 @@ pub fn build_exec_plan(
         post_hooks: Vec::new(),
         deps: effective.deps,
         companions: Vec::new(),
+        save_mounts: Vec::new(),
+        save_backup: false,
+        ludusavi_name: None,
         matched_game: Some(game_name.to_owned()),
         active_profiles,
         provenance: provenance.into_values().collect(),
@@ -695,6 +706,112 @@ fn apply_prefix_env(
             );
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure helper keeping build_launch_plan readable"
+)]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "single mode flag distinguishes direct vs wrapped invocation"
+)]
+fn apply_matched_game(
+    config: &Config,
+    req: &PlanRequest,
+    game_name: &str,
+    game: &GameConfig,
+    effective: &mut Profile,
+    mut command_line: Vec<String>,
+    is_direct_mode: bool,
+    provenance: &mut BTreeMap<String, ProvenanceEntry>,
+) -> Result<(Option<String>, Vec<String>), PlanError> {
+    apply_profile(
+        effective,
+        &game.overrides,
+        &SettingSource::Game(game_name.to_owned()),
+        provenance,
+    );
+    let working_dir = game.working_dir.clone().or_else(|| {
+        if is_direct_mode {
+            game.exe.as_deref().and_then(parent_dir)
+        } else {
+            None
+        }
+    });
+    if req.launch_mode != LaunchMode::SteamCompat {
+        command_line = apply_umu_runner(
+            config,
+            req,
+            game_name,
+            game,
+            effective,
+            command_line,
+            is_direct_mode,
+            provenance,
+        )?;
+    }
+    Ok((working_dir, command_line))
+}
+
+fn resolve_save_settings(
+    config: &Config,
+    default_saves_dir: Option<&str>,
+    matched_game: Option<&str>,
+    effective: &mut Profile,
+    provenance: &mut BTreeMap<String, ProvenanceEntry>,
+) -> (Vec<PlannedSaveMount>, bool, Option<String>) {
+    let Some(game_name) = matched_game else {
+        return (Vec::new(), false, None);
+    };
+    let Some(game) = config.games.get(game_name) else {
+        return (Vec::new(), false, None);
+    };
+
+    let save_backup = game.save_backup.unwrap_or(false);
+    let ludusavi_name = game
+        .ludusavi_name
+        .clone()
+        .or_else(|| Some(game_name.to_owned()));
+
+    let effective_saves_dir = config
+        .saves_dir
+        .as_deref()
+        .or(default_saves_dir)
+        .filter(|dir| !dir.trim().is_empty());
+
+    let Some(saves_dir) = effective_saves_dir else {
+        return (Vec::new(), save_backup, ludusavi_name);
+    };
+    let Some(wineprefix) = effective.env.get("WINEPREFIX").cloned() else {
+        return (Vec::new(), save_backup, ludusavi_name);
+    };
+    if game.saves.is_empty() {
+        return (Vec::new(), save_backup, ludusavi_name);
+    }
+
+    let mounts = plan_save_mounts(
+        saves_dir,
+        &sanitize_unit_slug(game_name),
+        &wineprefix,
+        &game.saves,
+    );
+    if !mounts.is_empty() {
+        let joined = append_pressure_vessel_rw(&mut effective.env, saves_dir);
+        effective
+            .unset_env
+            .retain(|k| k != "PRESSURE_VESSEL_FILESYSTEMS_RW");
+        provenance.insert(
+            "env.PRESSURE_VESSEL_FILESYSTEMS_RW".to_owned(),
+            ProvenanceEntry {
+                key: "env.PRESSURE_VESSEL_FILESYSTEMS_RW".to_owned(),
+                value: joined,
+                source: SettingSource::Derived("saves".to_owned()),
+            },
+        );
+    }
+
+    (mounts, save_backup, ludusavi_name)
 }
 
 pub(crate) fn parent_dir(path: &str) -> Option<String> {
@@ -1154,6 +1271,7 @@ mod tests {
                 umu_run: None,
                 winetricks: None,
                 fzf: None,
+                ludusavi: None,
             },
             display: DisplayConfig {
                 width: Some(3440),
@@ -1331,5 +1449,51 @@ mod tests {
             parent_dir("/var/games/game.exe").as_deref(),
             Some("/var/games")
         );
+    }
+
+    #[test]
+    fn plans_save_mounts_and_injects_pressure_vessel_rw() {
+        let mut config = sample_config();
+        config.saves_dir = Some("/var/games/saves".into());
+        config.runners.insert(
+            "ge".into(),
+            RunnerConfig {
+                path: "/nix/store/proton-ge".into(),
+                description: None,
+            },
+        );
+        config.games.insert(
+            "elden-ring".into(),
+            GameConfig {
+                exe: Some("/var/games/elden/eldenring.exe".into()),
+                runner: Some("ge".into()),
+                prefix: Some("/var/games/prefixes/elden-ring".into()),
+                saves: vec!["<appdata>/EldenRing".into()],
+                save_backup: Some(true),
+                ludusavi_name: Some("ELDEN RING".into()),
+                ..GameConfig::default()
+            },
+        );
+
+        let req = PlanRequest {
+            command: vec!["elden-ring".into()],
+            remove_profiles: vec!["base".into()],
+            ..PlanRequest::default()
+        };
+
+        let plan = build_launch_plan(&config, &req).unwrap();
+        assert_eq!(plan.save_mounts.len(), 1);
+        assert_eq!(
+            plan.save_mounts[0].external_path,
+            "/var/games/saves/elden-ring/0-eldenring"
+        );
+        assert_eq!(
+            plan.env
+                .get("PRESSURE_VESSEL_FILESYSTEMS_RW")
+                .map(String::as_str),
+            Some("/var/games/saves")
+        );
+        assert!(plan.save_backup);
+        assert_eq!(plan.ludusavi_name.as_deref(), Some("ELDEN RING"));
     }
 }

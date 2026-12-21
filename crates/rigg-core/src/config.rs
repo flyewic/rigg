@@ -33,6 +33,8 @@ pub struct Config {
     pub default_profiles: Option<Vec<String>>,
     /// Default runner name from `runners` (or absolute path, or `"native"`) used by `steam-compat`.
     pub default_runner: Option<String>,
+    /// Base directory for external managed saves (e.g. `"/var/games/saves"`).
+    pub saves_dir: Option<String>,
     /// Named compatibility runners (Proton-GE, Proton-CachyOS, Wine, etc.).
     pub runners: BTreeMap<String, RunnerConfig>,
     /// Named composable launch profiles.
@@ -88,6 +90,9 @@ impl Config {
         if overlay.default_runner.is_some() {
             out.default_runner.clone_from(&overlay.default_runner);
         }
+        if overlay.saves_dir.is_some() {
+            out.saves_dir.clone_from(&overlay.saves_dir);
+        }
 
         for (name, runner) in &overlay.runners {
             if let Some(existing) = out.runners.get(name) {
@@ -135,6 +140,8 @@ pub struct ToolsConfig {
     pub winetricks: Option<String>,
     /// Path to `fzf`.
     pub fzf: Option<String>,
+    /// Path to `ludusavi`.
+    pub ludusavi: Option<String>,
 }
 
 impl ToolsConfig {
@@ -173,6 +180,11 @@ impl ToolsConfig {
         non_empty_or(self.fzf.as_deref(), "fzf")
     }
 
+    /// Returns the configured path for `ludusavi`, falling back to `"ludusavi"`.
+    pub fn ludusavi_bin(&self) -> &str {
+        non_empty_or(self.ludusavi.as_deref(), "ludusavi")
+    }
+
     fn merge(&self, overlay: &Self) -> Self {
         Self {
             systemd_run: overlay
@@ -191,6 +203,7 @@ impl ToolsConfig {
                 .clone()
                 .or_else(|| self.winetricks.clone()),
             fzf: overlay.fzf.clone().or_else(|| self.fzf.clone()),
+            ludusavi: overlay.ludusavi.clone().or_else(|| self.ludusavi.clone()),
         }
     }
 }
@@ -476,6 +489,12 @@ pub struct GameConfig {
     pub profiles: Option<Vec<String>>,
     /// Companion apps (trainers, mod managers, helpers) for this game.
     pub companions: BTreeMap<String, CompanionConfig>,
+    /// Savegame paths inside the prefix to symlink out to `saves_dir` (e.g. `"<appdata>/EldenRing"`).
+    pub saves: Vec<String>,
+    /// Automatically run `ludusavi backup` after the game exits.
+    pub save_backup: Option<bool>,
+    /// Optional explicit game title in Ludusavi's manifest (defaults to game key).
+    pub ludusavi_name: Option<String>,
     /// Inline overrides applied after all profiles.
     #[serde(flatten)]
     pub overrides: Profile,
@@ -501,6 +520,12 @@ impl GameConfig {
                 companions.insert(name.clone(), companion.clone());
             }
         }
+        let mut saves = self.saves.clone();
+        for path in &overlay.saves {
+            if !saves.contains(path) {
+                saves.push(path.clone());
+            }
+        }
 
         Self {
             steam_app_id: overlay.steam_app_id.or(self.steam_app_id),
@@ -516,6 +541,12 @@ impl GameConfig {
             umu_id: overlay.umu_id.clone().or_else(|| self.umu_id.clone()),
             profiles: overlay.profiles.clone().or_else(|| self.profiles.clone()),
             companions,
+            saves,
+            save_backup: overlay.save_backup.or(self.save_backup),
+            ludusavi_name: overlay
+                .ludusavi_name
+                .clone()
+                .or_else(|| self.ludusavi_name.clone()),
             overrides: self.overrides.merge(&overlay.overrides),
         }
     }

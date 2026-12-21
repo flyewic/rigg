@@ -34,6 +34,7 @@ let
     winetricks =
       if cfg.winetricksPackage != null then "${cfg.winetricksPackage}/bin/winetricks" else null;
     fzf = if cfg.fzfPackage != null then "${cfg.fzfPackage}/bin/fzf" else null;
+    ludusavi = if cfg.ludusaviPackage != null then "${cfg.ludusaviPackage}/bin/ludusavi" else null;
   };
 
   nonEmptyTools = lib.filterAttrs (_: v: v != null && v != "") tools;
@@ -102,6 +103,12 @@ in
       type = types.nullOr types.package;
       default = null;
       description = "Optional fzf package whose binary path is baked into /etc/rigg/config.json (falls back to `fzf` on PATH).";
+    };
+
+    ludusaviPackage = mkOption {
+      type = types.nullOr types.package;
+      default = null;
+      description = "Optional ludusavi package whose binary path is baked into /etc/rigg/config.json (falls back to `ludusavi` on PATH).";
     };
   };
 

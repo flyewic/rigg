@@ -222,6 +222,8 @@ let
         runner = raw.runner or null;
         args = raw.args or null;
         deps = raw.deps or null;
+        saves = raw.saves or null;
+        ludusavi_name = raw.name or null;
         env = raw.env or null;
       };
     in
@@ -281,6 +283,12 @@ in
       type = types.bool;
       default = false;
       description = "Include rigg's committed `fixes/*.toml` game recipes as lowest-precedence defaults (user `games` entries always override them).";
+    };
+
+    savesDir = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Base directory for external savegame symlinks, snapshots, and ludusavi backups (defaults to `$XDG_DATA_HOME/rigg/saves`).";
     };
 
     runners = mkOption {
@@ -349,6 +357,21 @@ in
               default = { };
               description = "Companion apps (trainers, mod managers, helpers) for this game.";
             };
+            saves = mkOption {
+              type = types.listOf types.str;
+              default = [ ];
+              description = "Prefix-relative savegame paths symlinked outside the prefix under `savesDir` (e.g. `<appdata>/EldenRing`).";
+            };
+            saveBackup = mkOption {
+              type = types.nullOr types.bool;
+              default = null;
+              description = "Automatically run `ludusavi backup` after this game exits.";
+            };
+            ludusaviName = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = "Optional game title passed to `ludusavi` (defaults to the game key or built-in recipe name).";
+            };
           };
         }
       );
@@ -382,6 +405,7 @@ in
         };
         default_profiles = cfg.defaultProfiles;
         default_runner = cfg.defaultRunner;
+        saves_dir = cfg.savesDir;
         runners = lib.mapAttrs (
           _: r:
           dropNulls {
@@ -400,12 +424,15 @@ in
                 match_exe = g.matchExe;
                 working_dir = g.workingDir;
                 umu_id = g.umuId;
+                save_backup = g.saveBackup;
+                ludusavi_name = g.ludusaviName;
                 inherit (g)
                   exe
                   args
                   runner
                   prefix
                   profiles
+                  saves
                   ;
                 companions = lib.mapAttrs (_: serializeCompanion) g.companions;
               })

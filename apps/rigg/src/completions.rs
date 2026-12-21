@@ -5,11 +5,13 @@ use crate::cli::Shell;
 const BASH: &str = r#"_rigg_completions() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "run explain steam-compat shell exec deps fixes logs export-nix validate profiles runners games ps kill completions help version --skill --help --version" -- "$cur") )
+        COMPREPLY=( $(compgen -W "run explain steam-compat shell exec deps fixes logs saves export-nix validate profiles runners games ps kill completions help version --skill --help --version" -- "$cur") )
     elif [[ "${COMP_WORDS[1]}" == "deps" && ${COMP_CWORD} -eq 2 ]]; then
         COMPREPLY=( $(compgen -W "add remove list sync catalog pick --install -i" -- "$cur") )
     elif [[ "${COMP_WORDS[1]}" == "fixes" && ${COMP_CWORD} -eq 2 ]]; then
         COMPREPLY=( $(compgen -W "list show apply lookup" -- "$cur") )
+    elif [[ "${COMP_WORDS[1]}" == "saves" && ${COMP_CWORD} -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "list link snapshot backup restore" -- "$cur") )
     elif [[ "${COMP_WORDS[1]}" == "completions" && ${COMP_CWORD} -eq 2 ]]; then
         COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
     elif [[ "${COMP_WORDS[1]}" == "explain" && "$cur" == -* ]]; then
@@ -53,6 +55,7 @@ _rigg() {
                 'deps:Manage winetricks deps interactively (fzf) or directly'
                 'fixes:Browse, apply, or look up game fix recipes (built-in & Lutris)'
                 'logs:Inspect per-run captured game logs'
+                'saves:Manage external savegame symlinks, snapshots, and ludusavi backups'
                 'export-nix:Export local overrides.toml as a Nix snippet'
                 'validate:Validate merged config or a specific JSON/TOML file'
                 'profiles:List configured profiles and host defaults'
@@ -89,6 +92,17 @@ _rigg() {
                         'lookup:Look up fixes from Lutris API on demand'
                     )
                     _arguments '1:fixes command:((${fixes_cmds}))' '--as=[Game name in overrides.toml]:game:' '--apply=[Apply Lutris fix as game]:game:'
+                    ;;
+                saves)
+                    local -a saves_cmds
+                    saves_cmds=(
+                        'list:List configured savegame mounts'
+                        'link:Link or migrate prefix save paths into saves_dir'
+                        'snapshot:Create a copy-on-write snapshot of external saves'
+                        'backup:Back up saves with ludusavi'
+                        'restore:Restore saves with ludusavi'
+                    )
+                    _arguments '1:saves command:((${saves_cmds}))'
                     ;;
                 completions)
                     _values 'shell' bash zsh fish
@@ -127,6 +141,8 @@ complete -c rigg -n "__fish_use_subcommand" -f -a "logs" -d "Inspect per-run cap
 complete -c rigg -n "__fish_seen_subcommand_from logs" -s l -l list -d "List recorded logs for a game"
 complete -c rigg -n "__fish_seen_subcommand_from logs" -l path -d "Print path to latest log file"
 complete -c rigg -n "__fish_seen_subcommand_from logs" -s n -l lines -r -d "Show last N lines"
+complete -c rigg -n "__fish_use_subcommand" -f -a "saves" -d "Manage external savegame symlinks, snapshots, and ludusavi backups"
+complete -c rigg -n "__fish_seen_subcommand_from saves; and not __fish_seen_subcommand_from list link snapshot backup restore" -f -a "list link snapshot backup restore"
 complete -c rigg -n "__fish_use_subcommand" -f -a "export-nix" -d "Export local overrides.toml as a Nix snippet"
 complete -c rigg -n "__fish_use_subcommand" -f -a "validate" -d "Validate merged config or a specific file"
 complete -c rigg -n "__fish_use_subcommand" -f -a "profiles" -d "List configured profiles and host defaults"

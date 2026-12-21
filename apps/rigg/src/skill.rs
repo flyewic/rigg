@@ -27,6 +27,7 @@ Layers merge in ascending precedence:
 - `rigg deps add|remove|list|sync|catalog`: Non-interactive `winetricks` verb management (runs inside `umu-run` or Sniper+Proton; refuses to run if `WINEPREFIX` is unset).
 - `rigg fixes list|show|apply|lookup`: Browse/apply built-in `fixes/*.toml` recipes or query Lutris's public API on demand (`rigg fixes lookup <query> [--apply <game>]`).
 - `rigg logs [game] [--list] [--path] [-n <lines>]`: Inspect per-run captured stdout/stderr logs in `$XDG_STATE_HOME/rigg/logs/<game>/` (auto-pruned to last 10 runs; sets `PROTON_LOG_DIR` when `PROTON_LOG=1`).
+- `rigg saves list [game]` / `rigg saves link|snapshot|backup|restore <game>`: Manage external savegame symlinks outside prefixes (auto-injects `PRESSURE_VESSEL_FILESYSTEMS_RW`), take btrfs/CoW snapshots (`cp -a --reflink=auto`), and run `ludusavi` backup/restore (or auto-backup on exit when `save_backup = true`).
 - `rigg export-nix [game] [--file <path>]`: Print a pasteable `programs.rigg` Nix snippet from `overrides.toml`.
 - `rigg validate [--partial] [path]`: Validate merged config or a single JSON/TOML file (`--partial` skips cross-layer profile/runner checks for Hjem).
 - `rigg profiles` / `rigg runners` / `rigg games` / `rigg ps` / `rigg kill <query>`: Inspect state and active `rigg-*.scope` systemd cgroups.

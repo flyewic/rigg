@@ -7,6 +7,7 @@ pub mod deps;
 pub mod exec;
 pub mod fixes;
 pub mod logs;
+pub mod saves;
 pub mod steam_compat;
 
 use std::path::PathBuf;
@@ -26,6 +27,10 @@ pub use fixes::{apply_fix_to_overrides, fetch_lutris_installers, search_lutris_g
 pub use logs::{
     default_log_dir, latest_game_log, list_game_logs, list_logged_games, prepare_run_log,
     sanitize_log_slug,
+};
+pub use saves::{
+    SaveMountAction, default_ludusavi_backup_dir, default_saves_dir, run_ludusavi_backup,
+    run_ludusavi_restore, snapshot_game_saves, sync_save_mounts,
 };
 pub use steam_compat::{discover_sniper_run, sync_missing_prefix_deps};
 

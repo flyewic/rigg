@@ -73,6 +73,21 @@ pub(crate) struct LogsArgs {
     pub(crate) tail_lines: Option<usize>,
 }
 
+/// Subcommands under `rigg saves`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SavesCommand {
+    /// List configured save mounts (all games or a specific game).
+    List { game: Option<String> },
+    /// Create/migrate external savegame symlinks for a game now.
+    Link { game: String },
+    /// Create a copy-on-write snapshot of a game's external saves.
+    Snapshot { game: String },
+    /// Run `ludusavi backup` for a game.
+    Backup { game: String },
+    /// Run `ludusavi restore` for a game.
+    Restore { game: String },
+}
+
 /// Parsed top-level command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -99,6 +114,7 @@ pub(crate) enum Command {
     Deps(DepsCommand),
     Fixes(FixesCommand),
     Logs(LogsArgs),
+    Saves(SavesCommand),
     ExportNix {
         game: Option<String>,
         file: Option<PathBuf>,
@@ -144,6 +160,8 @@ USAGE:
   rigg fixes apply <SLUG|APPID> [--as <GAME>]
   rigg fixes lookup <QUERY> [--apply <GAME>]
   rigg logs [GAME] [--list] [--path] [-n <LINES>]
+  rigg saves list [GAME]
+  rigg saves link|snapshot|backup|restore <GAME>
   rigg export-nix [GAME] [--file <PATH>]
   rigg validate [--partial] [PATH]
   rigg profiles
@@ -186,6 +204,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
         "deps" => parse_deps(args.get(1..).unwrap_or(&[])),
         "fixes" => parse_fixes(args.get(1..).unwrap_or(&[])),
         "logs" => parse_logs(args.get(1..).unwrap_or(&[])),
+        "saves" => parse_saves(args.get(1..).unwrap_or(&[])),
         "export-nix" => parse_export_nix(args.get(1..).unwrap_or(&[])),
         "validate" => parse_validate(args.get(1..).unwrap_or(&[])),
         "profiles" => parse_no_args("profiles", args.get(1..).unwrap_or(&[]), Command::Profiles),
@@ -322,6 +341,50 @@ fn parse_logs(args: &[String]) -> Result<Command, String> {
         }
     }
     Ok(Command::Logs(parsed))
+}
+
+fn parse_saves(args: &[String]) -> Result<Command, String> {
+    let Some(first) = args.first().map(String::as_str) else {
+        return Ok(Command::Saves(SavesCommand::List { game: None }));
+    };
+    if is_help_flag(first) {
+        return Ok(Command::Help);
+    }
+    let rest = args.get(1..).unwrap_or(&[]);
+    match first {
+        "list" => match rest {
+            [] => Ok(Command::Saves(SavesCommand::List { game: None })),
+            [flag] if is_help_flag(flag) => Ok(Command::Help),
+            [game] if !game.starts_with('-') => Ok(Command::Saves(SavesCommand::List {
+                game: Some(game.clone()),
+            })),
+            _ => Err("usage: rigg saves list [GAME]".to_owned()),
+        },
+        "link" => parse_saves_single_game("link", rest, |game| SavesCommand::Link { game }),
+        "snapshot" => {
+            parse_saves_single_game("snapshot", rest, |game| SavesCommand::Snapshot { game })
+        }
+        "backup" => parse_saves_single_game("backup", rest, |game| SavesCommand::Backup { game }),
+        "restore" => {
+            parse_saves_single_game("restore", rest, |game| SavesCommand::Restore { game })
+        }
+        other => Err(format!(
+            "unknown `rigg saves` subcommand `{other}` (expected list, link, snapshot, backup, or restore)"
+        )),
+    }
+}
+
+fn parse_saves_single_game(
+    subcmd: &str,
+    args: &[String],
+    build: fn(String) -> SavesCommand,
+) -> Result<Command, String> {
+    match args {
+        [flag] if is_help_flag(flag) => Ok(Command::Help),
+        [game] if !game.starts_with('-') => Ok(Command::Saves(build(game.clone()))),
+        [flag] => Err(format!("unknown flag `{flag}` for `rigg saves {subcmd}`")),
+        _ => Err(format!("usage: rigg saves {subcmd} <GAME>")),
+    }
 }
 
 fn parse_fixes(args: &[String]) -> Result<Command, String> {

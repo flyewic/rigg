@@ -2,6 +2,7 @@ name = "Elden Ring"
 steam_app_id = 1245620
 umu_id = "umu-1245620"
 deps = ["vcrun2022"]
+saves = ["<appdata>/EldenRing"]
 
 notes = [
   "Enable PROTON_ENABLE_NVAPI=1 on NVIDIA GPUs for Reflex/DLSS mod support.",

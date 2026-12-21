@@ -27,6 +27,10 @@ pub fn export_config_nix(config: &Config) -> String {
         lines.push(format!("  defaultRunner = {};", nix_string(runner)));
     }
 
+    if let Some(saves_dir) = &config.saves_dir {
+        lines.push(format!("  savesDir = {};", nix_string(saves_dir)));
+    }
+
     if !config.runners.is_empty() {
         lines.push("  runners = {".to_owned());
         for (name, runner) in &config.runners {
@@ -148,6 +152,15 @@ fn push_game_fields(lines: &mut Vec<String>, game: &GameConfig, indent: usize) {
     }
     if !game.companions.is_empty() {
         push_companions(lines, &game.companions, indent);
+    }
+    if !game.saves.is_empty() {
+        lines.push(format!("{pad}saves = {};", format_str_list(&game.saves)));
+    }
+    if let Some(backup) = game.save_backup {
+        lines.push(format!("{pad}saveBackup = {backup};"));
+    }
+    if let Some(title) = &game.ludusavi_name {
+        lines.push(format!("{pad}ludusaviName = {};", nix_string(title)));
     }
     push_profile_fields(lines, &game.overrides, indent);
 }

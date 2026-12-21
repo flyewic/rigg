@@ -2,6 +2,7 @@ name = "Cyberpunk 2077"
 steam_app_id = 1091500
 umu_id = "umu-1091500"
 args = ["--launcher-skip"]
+saves = ["<userprofile>/Saved Games/CD Projekt Red/Cyberpunk 2077"]
 
 notes = [
   "Passing --launcher-skip bypasses REDlauncher for faster startup and cleaner gamescope focus.",

@@ -87,6 +87,14 @@ pub enum ValidationError {
         /// Invalid variable name.
         key: String,
     },
+    /// A declared savegame path is empty or attempts parent-directory traversal (`..`).
+    #[error("game `{game}` has invalid save path `{path}`")]
+    InvalidSavePath {
+        /// Game key in `config.games`.
+        game: String,
+        /// Invalid save path specification.
+        path: String,
+    },
 }
 
 /// Validates `config` in [`ValidationMode::Full`], returning all discovered [`ValidationError`]s.
@@ -160,6 +168,7 @@ pub fn validate_config_with_mode(
 
 fn validate_tools(config: &Config, errors: &mut Vec<ValidationError>) {
     let fields = [
+        ("saves_dir", config.saves_dir.as_deref()),
         ("tools.systemd_run", config.tools.systemd_run.as_deref()),
         ("tools.gamemoderun", config.tools.gamemoderun.as_deref()),
         ("tools.gamescope", config.tools.gamescope.as_deref()),
@@ -167,6 +176,7 @@ fn validate_tools(config: &Config, errors: &mut Vec<ValidationError>) {
         ("tools.umu_run", config.tools.umu_run.as_deref()),
         ("tools.winetricks", config.tools.winetricks.as_deref()),
         ("tools.fzf", config.tools.fzf.as_deref()),
+        ("tools.ludusavi", config.tools.ludusavi.as_deref()),
     ];
     for (name, val) in fields {
         if let Some(s) = val
@@ -257,11 +267,21 @@ fn validate_games(config: &Config, check_refs: bool, errors: &mut Vec<Validation
             ("prefix", game.prefix.as_deref()),
             ("working_dir", game.working_dir.as_deref()),
             ("match_exe", game.match_exe.as_deref()),
+            ("ludusavi_name", game.ludusavi_name.as_deref()),
         ] {
             if let Some(s) = value
                 && s.trim().is_empty()
             {
                 errors.push(ValidationError::EmptyField(format!("{prefix}.{field}")));
+            }
+        }
+
+        for save_path in &game.saves {
+            if save_path.trim().is_empty() || crate::saves::has_path_traversal(save_path) {
+                errors.push(ValidationError::InvalidSavePath {
+                    game: game_name.clone(),
+                    path: save_path.clone(),
+                });
             }
         }
 

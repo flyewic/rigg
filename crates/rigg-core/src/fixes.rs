@@ -31,6 +31,9 @@ pub struct FixRecipe {
     /// Optional `winetricks` verbs (e.g. `["vcrun2022"]`).
     #[serde(default)]
     pub deps: Vec<String>,
+    /// Optional prefix-relative savegame paths (e.g. `["<appdata>/EldenRing"]`).
+    #[serde(default)]
+    pub saves: Vec<String>,
     /// Optional environment variables.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -51,6 +54,8 @@ impl FixRecipe {
             umu_id: self.umu_id.clone(),
             runner: self.runner.clone(),
             args: (!self.args.is_empty()).then(|| self.args.clone()),
+            saves: self.saves.clone(),
+            ludusavi_name: Some(self.name.clone()),
             overrides: Profile {
                 deps: self.deps.clone(),
                 env: self.env.clone(),
@@ -143,6 +148,25 @@ pub fn apply_fix_toml(
         for verb in &recipe.deps {
             if !deps_array.iter().any(|v| v.as_str() == Some(verb.as_str())) {
                 deps_array.push(verb.as_str());
+            }
+        }
+    }
+    if !recipe.saves.is_empty() {
+        if !entry_table.contains_key("saves") {
+            entry_table.insert("saves", Item::Value(Value::Array(Array::new())));
+        }
+        let Some(saves_array) = entry_table.get_mut("saves").and_then(Item::as_array_mut) else {
+            return Err(TomlEditError::InvalidStructure {
+                path: format!("games.{game}.saves"),
+                expected: "an array",
+            });
+        };
+        for path in &recipe.saves {
+            if !saves_array
+                .iter()
+                .any(|v| v.as_str() == Some(path.as_str()))
+            {
+                saves_array.push(path.as_str());
             }
         }
     }
@@ -270,6 +294,7 @@ pub fn parse_lutris_installers_json(
             runner,
             args,
             deps,
+            saves: Vec::new(),
             env,
             notes,
             sources: vec![format!("https://lutris.net/games/{slug}/")],

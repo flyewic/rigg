@@ -10,6 +10,7 @@ pub mod deps;
 pub mod export;
 pub mod fixes;
 pub mod plan;
+pub mod saves;
 pub mod steam_compat;
 pub mod validate;
 
@@ -29,6 +30,10 @@ pub use fixes::{
 pub use plan::{
     ExecMode, LaunchMode, LaunchPlan, PlanError, PlanRequest, PlannedCompanion, ProvenanceEntry,
     SettingSource, build_exec_plan, build_launch_plan,
+};
+pub use saves::{
+    PlannedSaveMount, append_pressure_vessel_rw, expand_save_prefix_path, has_path_traversal,
+    plan_save_mounts,
 };
 pub use steam_compat::{
     SteamCompatError, SteamCompatPlan, SteamCompatRequest, build_steam_compat_plan,

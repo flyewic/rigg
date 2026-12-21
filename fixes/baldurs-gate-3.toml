@@ -2,6 +2,7 @@ name = "Baldur's Gate 3"
 steam_app_id = 1086940
 umu_id = "umu-1086940"
 args = ["--skip-launcher"]
+saves = ["<localappdata>/Larian Studios/Baldur's Gate 3"]
 
 notes = [
   "Passing --skip-launcher skips Larian Launcher directly into the game.",

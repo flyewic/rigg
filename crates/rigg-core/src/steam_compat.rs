@@ -9,6 +9,7 @@ use crate::plan::{
     LaunchMode, LaunchPlan, PlanError, PlanRequest, PlannedCompanion, ProvenanceEntry,
     SettingSource, basename, build_launch_plan, is_windows_executable, parent_dir,
 };
+use crate::saves::{append_pressure_vessel_rw, plan_save_mounts};
 
 /// Errors produced while planning a Steam compatibility tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -46,6 +47,8 @@ pub struct SteamCompatRequest {
     pub sniper_run_bin: Option<String>,
     /// Optional unit suffix (e.g. PID) for `systemd-run --unit`.
     pub scope_id: Option<String>,
+    /// Optional base directory used for external savegame storage when `config.saves_dir` is unset.
+    pub default_saves_dir: Option<String>,
 }
 
 /// Resolved Steam compatibility tool launch plan.
@@ -127,6 +130,7 @@ pub fn build_steam_compat_plan(
         steam_app_id: req.steam_app_id,
         scope_id: req.scope_id.clone(),
         default_prefix_dir: None,
+        default_saves_dir: req.default_saves_dir.clone(),
         launch_mode: LaunchMode::SteamCompat,
         scope_name_override: scope_name,
     };
@@ -150,6 +154,8 @@ pub fn build_steam_compat_plan(
     if let Some(game_name) = &matched_game
         && let Some(game) = config.games.get(game_name)
     {
+        apply_steam_save_mounts(&mut launch, config, req, game_name, game);
+
         let mut companion_base_env = launch.env.clone();
         companion_base_env.remove("MANGOHUD_CONFIG");
         companion_base_env.remove("ENABLE_HDR_WSI");
@@ -207,6 +213,7 @@ fn plan_native_steam_compat(
         steam_app_id: req.steam_app_id,
         scope_id: req.scope_id.clone(),
         default_prefix_dir: None,
+        default_saves_dir: req.default_saves_dir.clone(),
         launch_mode: LaunchMode::SteamCompat,
         scope_name_override: scope_name,
     };
@@ -265,6 +272,9 @@ fn plan_utility_proton_verb(
             post_hooks: Vec::new(),
             deps: Vec::new(),
             companions: Vec::new(),
+            save_mounts: Vec::new(),
+            save_backup: false,
+            ludusavi_name: None,
             matched_game,
             active_profiles: Vec::new(),
             provenance: Vec::new(),
@@ -283,6 +293,9 @@ fn empty_plan(matched_game: Option<String>) -> LaunchPlan {
         post_hooks: Vec::new(),
         deps: Vec::new(),
         companions: Vec::new(),
+        save_mounts: Vec::new(),
+        save_backup: false,
+        ludusavi_name: None,
         matched_game,
         active_profiles: Vec::new(),
         provenance: Vec::new(),
@@ -356,6 +369,41 @@ fn resolve_proton_runner(
     }
 
     Err(SteamCompatError::NoRunnerConfigured)
+}
+
+fn apply_steam_save_mounts(
+    launch: &mut LaunchPlan,
+    config: &Config,
+    req: &SteamCompatRequest,
+    game_name: &str,
+    game: &crate::config::GameConfig,
+) {
+    if game.saves.is_empty() || !launch.save_mounts.is_empty() {
+        return;
+    }
+    let Some(saves_dir) = config
+        .saves_dir
+        .as_deref()
+        .or(req.default_saves_dir.as_deref())
+        .filter(|dir| !dir.trim().is_empty())
+    else {
+        return;
+    };
+    let Some(pfx) = launch.env.get("WINEPREFIX").cloned() else {
+        return;
+    };
+    launch.save_mounts = plan_save_mounts(saves_dir, game_name, &pfx, &game.saves);
+    if !launch.save_mounts.is_empty() {
+        let joined = append_pressure_vessel_rw(&mut launch.env, saves_dir);
+        launch
+            .unset_env
+            .retain(|k| k != "PRESSURE_VESSEL_FILESYSTEMS_RW");
+        launch.provenance.push(ProvenanceEntry {
+            key: "env.PRESSURE_VESSEL_FILESYSTEMS_RW".to_owned(),
+            value: joined,
+            source: SettingSource::Derived("saves".to_owned()),
+        });
+    }
 }
 
 fn rewrite_steam_companions(

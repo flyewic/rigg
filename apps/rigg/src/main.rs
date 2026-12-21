@@ -18,15 +18,19 @@ use rigg_core::{
     export_config_nix, export_game_nix, find_builtin_fix, validate_config_with_mode,
 };
 use rigg_engine::{
-    ConfigPaths, DepsMutation, EngineError, WinetricksRuntime, apply_fix_to_overrides,
-    default_log_dir, default_prefix_dir, discover_sniper_run, execute_plan_with_log,
-    fetch_lutris_installers, install_winetricks_deps, latest_game_log, list_active_scopes,
-    list_game_logs, list_logged_games, load_config, load_file, mutate_overrides_deps,
-    pick_deps_with_fzf, pick_game_with_fzf, prepare_run_log, search_lutris_games, spawn_shell,
-    stop_scope, sync_missing_prefix_deps,
+    ConfigPaths, DepsMutation, EngineError, SaveMountAction, WinetricksRuntime,
+    apply_fix_to_overrides, default_log_dir, default_ludusavi_backup_dir, default_prefix_dir,
+    default_saves_dir, discover_sniper_run, execute_plan_with_log, fetch_lutris_installers,
+    install_winetricks_deps, latest_game_log, list_active_scopes, list_game_logs,
+    list_logged_games, load_config, load_file, mutate_overrides_deps, pick_deps_with_fzf,
+    pick_game_with_fzf, prepare_run_log, run_ludusavi_backup, run_ludusavi_restore,
+    search_lutris_games, snapshot_game_saves, spawn_shell, stop_scope, sync_missing_prefix_deps,
+    sync_save_mounts,
 };
 
-use crate::cli::{Command, DepsCommand, FixesCommand, LaunchArgs, LogsArgs, USAGE, parse_args};
+use crate::cli::{
+    Command, DepsCommand, FixesCommand, LaunchArgs, LogsArgs, SavesCommand, USAGE, parse_args,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -72,6 +76,7 @@ fn main() -> ExitCode {
         Command::Deps(deps_cmd) => run_deps(deps_cmd),
         Command::Fixes(fixes_cmd) => run_fixes(fixes_cmd),
         Command::Logs(logs_args) => run_logs(&logs_args),
+        Command::Saves(saves_cmd) => run_saves(saves_cmd),
         Command::ExportNix { game, file } => run_export_nix(game.as_deref(), file.as_deref()),
         Command::Explain {
             launch,
@@ -650,6 +655,257 @@ fn prepare_optional_log(plan: &LaunchPlan) -> Option<std::path::PathBuf> {
     prepare_run_log(&base_dir, label).ok()
 }
 
+fn resolve_effective_saves_dir(config: &rigg_core::Config) -> Option<String> {
+    config
+        .saves_dir
+        .clone()
+        .filter(|dir| !dir.trim().is_empty())
+        .or_else(default_saves_dir)
+}
+
+fn run_saves(cmd: SavesCommand) -> ExitCode {
+    match cmd {
+        SavesCommand::List { game } => run_saves_list(game.as_deref()),
+        SavesCommand::Link { game } => run_saves_link(&game),
+        SavesCommand::Snapshot { game } => run_saves_snapshot(&game),
+        SavesCommand::Backup { game } => run_saves_ludusavi(&game, LudusaviOp::Backup),
+        SavesCommand::Restore { game } => run_saves_ludusavi(&game, LudusaviOp::Restore),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LudusaviOp {
+    Backup,
+    Restore,
+}
+
+fn run_saves_list(game: Option<&str>) -> ExitCode {
+    let loaded = match load_config(&ConfigPaths::discover()) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(name) = game {
+        let plan = match resolve_game_plan_for_env(&loaded.config, name) {
+            Ok(plan) => plan,
+            Err(err) => {
+                eprintln!("rigg: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if plan.save_mounts.is_empty() {
+            println!(
+                "No external save mounts resolved for `{name}` (configure `saves` and `prefix`/`runner`)."
+            );
+        } else {
+            for mount in &plan.save_mounts {
+                let linked = Path::new(&mount.prefix_path).is_symlink();
+                let status = if linked { "linked" } else { "unlinked" };
+                println!(
+                    "[{status}] {}\n  prefix:   {}\n  external: {}",
+                    mount.spec, mount.prefix_path, mount.external_path
+                );
+            }
+        }
+        if plan.save_backup {
+            println!(
+                "auto-backup: enabled (ludusavi: {})",
+                plan.ludusavi_name.as_deref().unwrap_or(name)
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let mut found = false;
+    for (name, cfg) in &loaded.config.games {
+        if cfg.saves.is_empty() && !cfg.save_backup.unwrap_or(false) {
+            continue;
+        }
+        found = true;
+        let backup = if cfg.save_backup.unwrap_or(false) {
+            " [auto-backup]"
+        } else {
+            ""
+        };
+        println!("{name}\t{} mount(s){backup}", cfg.saves.len());
+    }
+    if !found {
+        println!("No games have `saves` or `save_backup` configured.");
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_saves_link(game: &str) -> ExitCode {
+    let loaded = match load_config(&ConfigPaths::discover()) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let plan = match resolve_game_plan_for_env(&loaded.config, game) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if plan.save_mounts.is_empty() {
+        eprintln!(
+            "rigg: no save mounts resolved for `{game}` (configure `saves` and `prefix`/`runner`)"
+        );
+        return ExitCode::FAILURE;
+    }
+
+    match sync_save_mounts(&plan.save_mounts) {
+        Ok(actions) => {
+            for (mount, action) in actions {
+                match action {
+                    SaveMountAction::AlreadyLinked => {
+                        println!(
+                            "already linked: {} -> {}",
+                            mount.prefix_path, mount.external_path
+                        );
+                    }
+                    SaveMountAction::Linked => {
+                        println!("linked: {} -> {}", mount.prefix_path, mount.external_path);
+                    }
+                    SaveMountAction::MigratedAndLinked => {
+                        println!(
+                            "migrated & linked: {} -> {}",
+                            mount.prefix_path, mount.external_path
+                        );
+                    }
+                    SaveMountAction::BackedUpAndLinked { backup_path } => {
+                        println!(
+                            "backed up existing prefix saves to {} and linked {} -> {}",
+                            backup_path.display(),
+                            mount.prefix_path,
+                            mount.external_path
+                        );
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_saves_snapshot(game: &str) -> ExitCode {
+    let loaded = match load_config(&ConfigPaths::discover()) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let Some(saves_dir) = resolve_effective_saves_dir(&loaded.config) else {
+        eprintln!("rigg: could not determine saves directory (set `saves_dir` or RIGG_SAVES_DIR)");
+        return ExitCode::FAILURE;
+    };
+
+    match snapshot_game_saves(&saves_dir, game) {
+        Ok(dest) => {
+            println!("snapshot created: {}", dest.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_saves_ludusavi(game: &str, op: LudusaviOp) -> ExitCode {
+    let loaded = match load_config(&ConfigPaths::discover()) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let Some(saves_dir) = resolve_effective_saves_dir(&loaded.config) else {
+        eprintln!("rigg: could not determine saves directory (set `saves_dir` or RIGG_SAVES_DIR)");
+        return ExitCode::FAILURE;
+    };
+
+    let plan = match resolve_game_plan_for_env(&loaded.config, game) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let title = plan.ludusavi_name.as_deref().unwrap_or(game);
+    let backup_dir = default_ludusavi_backup_dir(&saves_dir);
+    let wineprefix = plan.env.get("WINEPREFIX").map(String::as_str);
+    let ludusavi_bin = loaded.config.tools.ludusavi_bin();
+
+    let result = match op {
+        LudusaviOp::Backup => run_ludusavi_backup(ludusavi_bin, title, &backup_dir, wineprefix),
+        LudusaviOp::Restore => run_ludusavi_restore(ludusavi_bin, title, &backup_dir, wineprefix),
+    };
+
+    match result {
+        Ok(()) => {
+            let verb = match op {
+                LudusaviOp::Backup => "backed up",
+                LudusaviOp::Restore => "restored",
+            };
+            println!("{verb} `{title}` via ludusavi ({})", backup_dir.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn sync_plan_saves_before_launch(plan: &LaunchPlan) {
+    if plan.save_mounts.is_empty() {
+        return;
+    }
+    if let Err(err) = sync_save_mounts(&plan.save_mounts) {
+        eprintln!("rigg: warning: save mount sync failed: {err}");
+    }
+}
+
+fn run_post_exit_save_backup(config: &rigg_core::Config, plan: &LaunchPlan) {
+    if !plan.save_backup {
+        return;
+    }
+    let Some(saves_dir) = resolve_effective_saves_dir(config) else {
+        eprintln!("rigg: warning: save_backup enabled but saves_dir could not be resolved");
+        return;
+    };
+    let Some(title) = plan
+        .ludusavi_name
+        .as_deref()
+        .or(plan.matched_game.as_deref())
+    else {
+        return;
+    };
+    let backup_dir = default_ludusavi_backup_dir(&saves_dir);
+    let wineprefix = plan.env.get("WINEPREFIX").map(String::as_str);
+    let ludusavi_bin = config.tools.ludusavi_bin();
+    if let Err(err) = run_ludusavi_backup(ludusavi_bin, title, &backup_dir, wineprefix) {
+        eprintln!("rigg: warning: post-exit ludusavi backup failed: {err}");
+    }
+}
+
 fn run_fixes(cmd: FixesCommand) -> ExitCode {
     match cmd {
         FixesCommand::List => {
@@ -789,6 +1045,9 @@ fn print_fix_recipe(recipe: &FixRecipe) {
     if !recipe.deps.is_empty() {
         println!("deps: {}", recipe.deps.join(", "));
     }
+    if !recipe.saves.is_empty() {
+        println!("saves: {}", recipe.saves.join(", "));
+    }
     if !recipe.env.is_empty() {
         println!("env:");
         for (k, v) in &recipe.env {
@@ -894,6 +1153,7 @@ fn run_steam_compat(verb: &str, command: &[String]) -> ExitCode {
             .filter(|s| !s.is_empty()),
         sniper_run_bin: discover_sniper_run(),
         scope_id: Some(std::process::id().to_string()),
+        default_saves_dir: default_saves_dir(),
     };
 
     let plan = match build_steam_compat_plan(&loaded.config, &req) {
@@ -917,6 +1177,10 @@ fn run_steam_compat(verb: &str, command: &[String]) -> ExitCode {
         }
     }
 
+    if plan.is_game_launch {
+        sync_plan_saves_before_launch(&plan.launch);
+    }
+
     let log_path = if plan.is_game_launch {
         prepare_optional_log(&plan.launch)
     } else {
@@ -925,6 +1189,9 @@ fn run_steam_compat(verb: &str, command: &[String]) -> ExitCode {
 
     match execute_plan_with_log(&plan.launch, log_path.as_deref()) {
         Ok(outcome) => {
+            if plan.is_game_launch {
+                run_post_exit_save_backup(&loaded.config, &plan.launch);
+            }
             for err in &outcome.companion_errors {
                 eprintln!("rigg: {err}");
             }
@@ -966,6 +1233,7 @@ fn run_explain_steam_compat(mut launch: LaunchArgs) -> ExitCode {
             .filter(|s| !s.is_empty()),
         sniper_run_bin: discover_sniper_run(),
         scope_id: Some(std::process::id().to_string()),
+        default_saves_dir: default_saves_dir(),
     };
 
     let plan = match build_steam_compat_plan(&loaded.config, &req) {
@@ -1047,9 +1315,12 @@ fn run_launch(launch: LaunchArgs) -> ExitCode {
         }
     };
 
+    sync_plan_saves_before_launch(&plan);
+
     let log_path = prepare_optional_log(&plan);
     match execute_plan_with_log(&plan, log_path.as_deref()) {
         Ok(outcome) => {
+            run_post_exit_save_backup(&loaded.config, &plan);
             for err in &outcome.companion_errors {
                 eprintln!("rigg: {err}");
             }
@@ -1088,6 +1359,7 @@ fn to_plan_request(launch: LaunchArgs) -> PlanRequest {
         steam_app_id: current_steam_app_id(),
         scope_id: Some(std::process::id().to_string()),
         default_prefix_dir: default_prefix_dir(),
+        default_saves_dir: default_saves_dir(),
         launch_mode: if launch.saw_separator {
             LaunchMode::ExplicitCommand
         } else {
@@ -1142,6 +1414,23 @@ fn print_explain(loaded_files: &[std::path::PathBuf], plan: &LaunchPlan) {
 
     if !plan.deps.is_empty() {
         println!("deps: {}", plan.deps.join(", "));
+    }
+
+    if !plan.save_mounts.is_empty() {
+        println!("saves:");
+        for mount in &plan.save_mounts {
+            println!("  - {} -> {}", mount.prefix_path, mount.external_path);
+        }
+    }
+
+    if plan.save_backup {
+        println!(
+            "save_backup: true (ludusavi: {})",
+            plan.ludusavi_name
+                .as_deref()
+                .or(plan.matched_game.as_deref())
+                .unwrap_or("(unnamed)")
+        );
     }
 
     if !plan.companions.is_empty() {
