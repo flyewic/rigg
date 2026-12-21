@@ -1,0 +1,52 @@
+//! Shell completion scripts for `rigg`.
+
+use crate::cli::Shell;
+
+const BASH: &str = r#"_rigg_completions() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "run explain validate profiles runners completions help version" -- "$cur") )
+    elif [[ "${COMP_WORDS[1]}" == "completions" && ${COMP_CWORD} -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
+    fi
+}
+complete -F _rigg_completions rigg
+"#;
+
+const ZSH: &str = r#"#compdef rigg
+
+_rigg() {
+    local -a commands
+    commands=(
+        'run:Launch a command through the rigg pipeline'
+        'explain:Show the resolved launch plan and setting provenance'
+        'validate:Validate merged config or a specific JSON/TOML file'
+        'profiles:List configured profiles and host defaults'
+        'runners:List registered compatibility runners'
+        'completions:Generate shell completions'
+        'help:Print usage information'
+        'version:Print version'
+    )
+    _describe 'command' commands
+}
+
+_rigg "$@"
+"#;
+
+const FISH: &str = r#"complete -c rigg -f
+complete -c rigg -n "__fish_use_subcommand" -a "run" -d "Launch a command through the rigg pipeline"
+complete -c rigg -n "__fish_use_subcommand" -a "explain" -d "Show the resolved launch plan and provenance"
+complete -c rigg -n "__fish_use_subcommand" -a "validate" -d "Validate merged config or a specific file"
+complete -c rigg -n "__fish_use_subcommand" -a "profiles" -d "List configured profiles and host defaults"
+complete -c rigg -n "__fish_use_subcommand" -a "runners" -d "List registered compatibility runners"
+complete -c rigg -n "__fish_use_subcommand" -a "completions" -d "Generate shell completions"
+complete -c rigg -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
+"#;
+
+pub(crate) fn script(shell: Shell) -> &'static str {
+    match shell {
+        Shell::Bash => BASH,
+        Shell::Zsh => ZSH,
+        Shell::Fish => FISH,
+    }
+}

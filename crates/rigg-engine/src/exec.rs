@@ -1,0 +1,106 @@
+//! Process execution, environment application, and guaranteed post-hook teardown.
+
+use std::process::{Command, ExitStatus};
+
+use rigg_core::LaunchPlan;
+
+use crate::EngineError;
+
+/// Result of executing a [`LaunchPlan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionOutcome {
+    /// Exit code returned by the launched process (128 + signal or 1 on unknown).
+    pub exit_code: i32,
+    /// Non-fatal errors reported by post-exit hooks.
+    pub post_hook_errors: Vec<String>,
+}
+
+/// Executes `plan`, running pre-hooks, spawning the planned command, and always running post-hooks.
+///
+/// # Errors
+///
+/// Returns [`EngineError`] if a pre-hook fails or the target program cannot be spawned.
+pub fn execute_plan(plan: &LaunchPlan) -> Result<ExecutionOutcome, EngineError> {
+    for hook in &plan.pre_hooks {
+        run_hook(hook).map_err(|detail| EngineError::PreHookFailed {
+            command: hook.clone(),
+            detail,
+        })?;
+    }
+
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&plan.args);
+    for key in &plan.unset_env {
+        cmd.env_remove(key);
+    }
+    cmd.envs(&plan.env);
+
+    let spawn_result = cmd.status();
+    let post_hook_errors = run_post_hooks(&plan.post_hooks);
+
+    let status = spawn_result.map_err(|source| EngineError::SpawnFailed {
+        program: plan.program.clone(),
+        source,
+    })?;
+
+    Ok(ExecutionOutcome {
+        exit_code: status_to_code(status),
+        post_hook_errors,
+    })
+}
+
+fn run_hook(command: &str) -> Result<(), String> {
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .status()
+        .map_err(|err| format!("failed to spawn shell: {err}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("exited with code {}", status_to_code(status)))
+    }
+}
+
+fn run_post_hooks(hooks: &[String]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for hook in hooks {
+        if let Err(detail) = run_hook(hook) {
+            errors.push(format!("post-hook `{hook}` failed: {detail}"));
+        }
+    }
+    errors
+}
+
+fn status_to_code(status: ExitStatus) -> i32 {
+    status.code().unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn executes_command_and_runs_post_hooks_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let plan = LaunchPlan {
+            program: "sh".into(),
+            args: vec!["-c".into(), "exit 7".into()],
+            env: BTreeMap::new(),
+            unset_env: Vec::new(),
+            pre_hooks: Vec::new(),
+            post_hooks: vec![format!("touch '{}'", marker.display())],
+            matched_game: None,
+            active_profiles: Vec::new(),
+            provenance: Vec::new(),
+        };
+
+        let outcome = execute_plan(&plan).unwrap();
+        assert_eq!(outcome.exit_code, 7);
+        assert_eq!(outcome.post_hook_errors, Vec::<String>::new());
+        assert!(marker.exists());
+    }
+}

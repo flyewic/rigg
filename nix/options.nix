@@ -1,0 +1,257 @@
+{ lib }:
+let
+  inherit (lib) mkOption types;
+
+  dropNulls = lib.filterAttrs (_: v: v != null);
+
+  gamescopeSubmodule = types.submodule {
+    options = {
+      enabled = mkOption {
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Enable or disable gamescope wrapping.";
+      };
+      width = mkOption {
+        type = types.nullOr types.ints.unsigned;
+        default = null;
+        description = "Output width (-W). Falls back to display.width.";
+      };
+      height = mkOption {
+        type = types.nullOr types.ints.unsigned;
+        default = null;
+        description = "Output height (-H). Falls back to display.height.";
+      };
+      refresh = mkOption {
+        type = types.nullOr types.ints.unsigned;
+        default = null;
+        description = "Output refresh rate (-r). Falls back to display.refresh.";
+      };
+      fullscreen = mkOption {
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Run fullscreen (-f). Defaults to true when gamescope is enabled.";
+      };
+      hdr = mkOption {
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Enable HDR output (--hdr-enabled + ENABLE_HDR_WSI=1).";
+      };
+      extraArgs = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Extra arguments passed to gamescope before --.";
+      };
+    };
+  };
+
+  profileOptions = {
+    env = mkOption {
+      type = types.attrsOf types.str;
+      default = { };
+      description = "Environment variables to set.";
+    };
+    unsetEnv = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = "Environment variables to unset before launch.";
+    };
+    systemdScope = mkOption {
+      type = types.nullOr types.bool;
+      default = null;
+      description = "Wrap the game in `systemd-run --user --scope`.";
+    };
+    gamemode = mkOption {
+      type = types.nullOr types.bool;
+      default = null;
+      description = "Wrap the game with `gamemoderun`.";
+    };
+    mangohud = mkOption {
+      type = types.nullOr types.bool;
+      default = null;
+      description = "Wrap the game with `mangohud`.";
+    };
+    mangohudConfig = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Value for `MANGOHUD_CONFIG` when `mangohud` is enabled.";
+    };
+    gamescope = mkOption {
+      type = types.nullOr gamescopeSubmodule;
+      default = null;
+      description = "Gamescope wrapper settings.";
+    };
+    preHooks = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = "Shell commands executed before launch.";
+    };
+    postHooks = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = "Shell commands executed after exit.";
+    };
+  };
+
+  runnerSubmodule = types.submodule {
+    options = {
+      package = mkOption {
+        type = types.package;
+        description = "Compatibility tool package (e.g. pkgs.proton-ge-bin).";
+      };
+      description = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional human-readable description.";
+      };
+    };
+  };
+
+  serializeGamescope =
+    gs:
+    if gs == null then
+      null
+    else
+      dropNulls {
+        inherit (gs)
+          enabled
+          width
+          height
+          refresh
+          fullscreen
+          hdr
+          ;
+        extra_args = gs.extraArgs;
+      };
+
+  serializeProfile =
+    prof:
+    dropNulls {
+      inherit (prof) env gamemode mangohud;
+      unset_env = prof.unsetEnv;
+      systemd_scope = prof.systemdScope;
+      mangohud_config = prof.mangohudConfig;
+      gamescope = serializeGamescope prof.gamescope;
+      pre_hooks = prof.preHooks;
+      post_hooks = prof.postHooks;
+    };
+
+  runnerPath = pkg: if pkg ? steamcompattool then "${pkg.steamcompattool}" else "${pkg}";
+in
+{
+  commonOptions = {
+    display = {
+      width = mkOption {
+        type = types.nullOr types.ints.unsigned;
+        default = null;
+        description = "Host primary display width in pixels.";
+      };
+      height = mkOption {
+        type = types.nullOr types.ints.unsigned;
+        default = null;
+        description = "Host primary display height in pixels.";
+      };
+      refresh = mkOption {
+        type = types.nullOr types.ints.unsigned;
+        default = null;
+        description = "Host primary display refresh rate in Hz.";
+      };
+      hdr = mkOption {
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Whether the host primary display supports HDR.";
+      };
+    };
+
+    defaultProfiles = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = "Profiles enabled automatically on this host.";
+    };
+
+    runners = mkOption {
+      type = types.attrsOf runnerSubmodule;
+      default = { };
+      description = "Registered Proton/Wine compatibility tool packages.";
+    };
+
+    profiles = mkOption {
+      type = types.attrsOf (types.submodule { options = profileOptions; });
+      default = { };
+      description = "Named composable launch profiles.";
+    };
+
+    games = mkOption {
+      type = types.attrsOf (
+        types.submodule {
+          options = profileOptions // {
+            steamAppId = mkOption {
+              type = types.nullOr types.ints.unsigned;
+              default = null;
+              description = "Steam AppID matched automatically when run as `rigg %command%`.";
+            };
+            matchExe = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = "Case-insensitive substring matched against the executable basename.";
+            };
+            profiles = mkOption {
+              type = types.listOf types.str;
+              default = [ ];
+              description = "Named profiles enabled for this game.";
+            };
+          };
+        }
+      );
+      default = { };
+      description = "Per-game launch rules and overrides.";
+    };
+  };
+
+  inherit runnerPath;
+
+  mkValidatedConfig =
+    {
+      pkgs,
+      riggPkg,
+      name,
+      cfg,
+      tools ? { },
+    }:
+    let
+      raw = {
+        version = 1;
+        tools = dropNulls tools;
+        display = dropNulls {
+          inherit (cfg.display)
+            width
+            height
+            refresh
+            hdr
+            ;
+        };
+        default_profiles = cfg.defaultProfiles;
+        runners = lib.mapAttrs (
+          _: r:
+          dropNulls {
+            path = runnerPath r.package;
+            inherit (r) description;
+          }
+        ) cfg.runners;
+        profiles = lib.mapAttrs (_: serializeProfile) cfg.profiles;
+        games = lib.mapAttrs (
+          _: g:
+          (serializeProfile g)
+          // (dropNulls {
+            steam_app_id = g.steamAppId;
+            match_exe = g.matchExe;
+            inherit (g) profiles;
+          })
+        ) cfg.games;
+      };
+      jsonFile = pkgs.writeText "${name}.json" (builtins.toJSON raw);
+    in
+    pkgs.runCommand "${name}-validated.json" { } ''
+      ${lib.getExe riggPkg} validate ${jsonFile}
+      cp ${jsonFile} $out
+    '';
+}

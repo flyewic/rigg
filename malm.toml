@@ -1,0 +1,23 @@
+[tasks.check]
+desc = "Run fmt, crate layering, clippy (-D warnings), and workspace tests"
+run = "cargo run -p xtask -- check"
+
+[tasks.deps]
+desc = "Verify unidirectional crate layering"
+run = "cargo run -p xtask -- deps"
+
+[tasks.fmt]
+desc = "Format Rust and Nix files"
+run = "cargo fmt --all && nixfmt flake.nix nix/*.nix"
+
+[tasks.test]
+desc = "Run workspace test suite"
+run = "cargo test --workspace"
+
+[tasks.build]
+desc = "Build release rigg binary"
+run = "cargo build --release -p rigg"
+
+[tasks.nix-check]
+desc = "Build package and run flake checks"
+run = "nix flake check"

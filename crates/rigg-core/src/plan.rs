@@ -1,0 +1,692 @@
+//! Profile resolution, provenance tracking, and deterministic launch pipeline planning.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use thiserror::Error;
+
+use crate::config::{Config, GamescopeConfig, Profile};
+
+/// Errors produced while planning a launch.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PlanError {
+    /// No target command was provided.
+    #[error("no command specified to launch")]
+    EmptyCommand,
+    /// A profile requested on the CLI does not exist.
+    #[error("unknown profile `{0}`")]
+    UnknownProfile(String),
+    /// A game requested via `--game` does not exist.
+    #[error("unknown game `{0}`")]
+    UnknownGame(String),
+}
+
+/// Identifies which configuration layer supplied a resolved setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingSource {
+    /// Host display default from `config.display`.
+    HostDisplay,
+    /// Named profile from `config.profiles`.
+    Profile(String),
+    /// Inline override from `config.games.<name>`.
+    Game(String),
+    /// Command-line flag (`--env`, `+profile`, etc.).
+    Cli,
+    /// Implicit setting derived by a wrapper (e.g. `ENABLE_HDR_WSI=1` for HDR gamescope).
+    Derived(String),
+}
+
+impl fmt::Display for SettingSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HostDisplay => write!(f, "host display"),
+            Self::Profile(name) => write!(f, "profile:{name}"),
+            Self::Game(name) => write!(f, "game:{name}"),
+            Self::Cli => write!(f, "cli"),
+            Self::Derived(reason) => write!(f, "derived:{reason}"),
+        }
+    }
+}
+
+/// Records where a resolved setting came from for `rigg explain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvenanceEntry {
+    /// Setting key (e.g. `gamemode`, `gamescope.width`, `env.ENABLE_HDR_WSI`).
+    pub key: String,
+    /// Resolved value formatted for display.
+    pub value: String,
+    /// Source layer that determined the final value.
+    pub source: SettingSource,
+}
+
+/// Inputs required to build a [`LaunchPlan`] without performing I/O.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanRequest {
+    /// Target command and arguments (e.g. Steam's `%command%`).
+    pub command: Vec<String>,
+    /// Explicit `--game <name>` selection, bypassing auto-match.
+    pub explicit_game: Option<String>,
+    /// Profiles explicitly added on the CLI (`+profile`).
+    pub add_profiles: Vec<String>,
+    /// Profiles explicitly removed on the CLI (`-profile`).
+    pub remove_profiles: Vec<String>,
+    /// Extra environment variables passed on the CLI (`--env K=V`).
+    pub extra_env: BTreeMap<String, String>,
+    /// `SteamAppId` observed in the caller's environment, if any.
+    pub steam_app_id: Option<u64>,
+    /// Optional unit suffix (e.g. PID) for deterministic `systemd-run --unit` naming.
+    pub scope_id: Option<String>,
+}
+
+/// Complete, ready-to-execute launch plan assembled by `rigg-core`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPlan {
+    /// Final outer program to execute.
+    pub program: String,
+    /// Arguments passed to [`LaunchPlan::program`].
+    pub args: Vec<String>,
+    /// Environment variables to set for the child process.
+    pub env: BTreeMap<String, String>,
+    /// Environment variables to unset for the child process.
+    pub unset_env: Vec<String>,
+    /// Shell commands to run before launching the game.
+    pub pre_hooks: Vec<String>,
+    /// Shell commands to run after the game exits.
+    pub post_hooks: Vec<String>,
+    /// Matched game key from `config.games`, if any.
+    pub matched_game: Option<String>,
+    /// Final ordered list of active profile names.
+    pub active_profiles: Vec<String>,
+    /// Provenance entries for `rigg explain`.
+    pub provenance: Vec<ProvenanceEntry>,
+}
+
+/// Resolves profiles, game overrides, and wrapper pipeline into a [`LaunchPlan`].
+///
+/// Wrapper ordering is fixed so tools never conflict:
+/// `systemd-run --user --scope` -> `gamemoderun` -> `gamescope` -> `mangohud` -> target command.
+///
+/// # Errors
+///
+/// Returns [`PlanError`] if no command was provided or an explicit game/profile does not exist.
+pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPlan, PlanError> {
+    let Some(target_program) = req.command.first() else {
+        return Err(PlanError::EmptyCommand);
+    };
+
+    let matched_game = match_game(config, req, target_program)?;
+    let active_profiles = resolve_profile_list(config, req, matched_game.as_deref())?;
+
+    let mut provenance: BTreeMap<String, ProvenanceEntry> = BTreeMap::new();
+    let mut effective = Profile::default();
+
+    for profile_name in &active_profiles {
+        let Some(profile) = config.profiles.get(profile_name) else {
+            return Err(PlanError::UnknownProfile(profile_name.clone()));
+        };
+        apply_profile(
+            &mut effective,
+            profile,
+            &SettingSource::Profile(profile_name.clone()),
+            &mut provenance,
+        );
+    }
+
+    if let Some(game_name) = &matched_game
+        && let Some(game) = config.games.get(game_name)
+    {
+        apply_profile(
+            &mut effective,
+            &game.overrides,
+            &SettingSource::Game(game_name.clone()),
+            &mut provenance,
+        );
+    }
+
+    for (key, value) in &req.extra_env {
+        effective.env.insert(key.clone(), value.clone());
+        record(
+            &mut provenance,
+            format!("env.{key}"),
+            value.clone(),
+            SettingSource::Cli,
+        );
+    }
+
+    let mut command_line = req.command.clone();
+    command_line = wrap_pipeline(
+        config,
+        &mut effective,
+        command_line,
+        matched_game.as_deref(),
+        target_program,
+        req.scope_id.as_deref(),
+        &mut provenance,
+    );
+
+    let mut iter = command_line.into_iter();
+    let Some(program) = iter.next() else {
+        return Err(PlanError::EmptyCommand);
+    };
+    let args: Vec<String> = iter.collect();
+
+    Ok(LaunchPlan {
+        program,
+        args,
+        env: effective.env,
+        unset_env: effective.unset_env,
+        pre_hooks: effective.pre_hooks,
+        post_hooks: effective.post_hooks,
+        matched_game,
+        active_profiles,
+        provenance: provenance.into_values().collect(),
+    })
+}
+
+fn match_game(
+    config: &Config,
+    req: &PlanRequest,
+    target_program: &str,
+) -> Result<Option<String>, PlanError> {
+    if let Some(explicit) = &req.explicit_game {
+        if config.games.contains_key(explicit) {
+            return Ok(Some(explicit.clone()));
+        }
+        return Err(PlanError::UnknownGame(explicit.clone()));
+    }
+
+    if let Some(app_id) = req.steam_app_id {
+        for (name, game) in &config.games {
+            if game.steam_app_id == Some(app_id) {
+                return Ok(Some(name.clone()));
+            }
+        }
+    }
+
+    let exe_lower = basename(target_program).to_ascii_lowercase();
+    for (name, game) in &config.games {
+        if let Some(needle) = &game.match_exe
+            && !needle.is_empty()
+            && exe_lower.contains(&needle.to_ascii_lowercase())
+        {
+            return Ok(Some(name.clone()));
+        }
+    }
+
+    Ok(None)
+}
+
+fn resolve_profile_list(
+    config: &Config,
+    req: &PlanRequest,
+    matched_game: Option<&str>,
+) -> Result<Vec<String>, PlanError> {
+    for name in &req.add_profiles {
+        if !config.profiles.contains_key(name) {
+            return Err(PlanError::UnknownProfile(name.clone()));
+        }
+    }
+
+    let mut ordered = Vec::new();
+    for name in &config.default_profiles {
+        push_unique(&mut ordered, name);
+    }
+    if let Some(game_name) = matched_game
+        && let Some(game) = config.games.get(game_name)
+    {
+        for name in &game.profiles {
+            push_unique(&mut ordered, name);
+        }
+    }
+    for name in &req.add_profiles {
+        push_unique(&mut ordered, name);
+    }
+
+    ordered.retain(|name| !req.remove_profiles.contains(name));
+    Ok(ordered)
+}
+
+fn push_unique(list: &mut Vec<String>, item: &str) {
+    if !list.iter().any(|existing| existing == item) {
+        list.push(item.to_owned());
+    }
+}
+
+fn apply_profile(
+    target: &mut Profile,
+    layer: &Profile,
+    source: &SettingSource,
+    provenance: &mut BTreeMap<String, ProvenanceEntry>,
+) {
+    for (key, value) in &layer.env {
+        target.env.insert(key.clone(), value.clone());
+        record(
+            provenance,
+            format!("env.{key}"),
+            value.clone(),
+            source.clone(),
+        );
+    }
+
+    for key in &layer.unset_env {
+        if !target.unset_env.contains(key) {
+            target.unset_env.push(key.clone());
+        }
+        target.env.remove(key);
+        record(
+            provenance,
+            format!("unset_env.{key}"),
+            "unset".to_owned(),
+            source.clone(),
+        );
+    }
+
+    if let Some(val) = layer.systemd_scope {
+        target.systemd_scope = Some(val);
+        record(
+            provenance,
+            "systemd_scope".to_owned(),
+            val.to_string(),
+            source.clone(),
+        );
+    }
+    if let Some(val) = layer.gamemode {
+        target.gamemode = Some(val);
+        record(
+            provenance,
+            "gamemode".to_owned(),
+            val.to_string(),
+            source.clone(),
+        );
+    }
+    if let Some(val) = layer.mangohud {
+        target.mangohud = Some(val);
+        record(
+            provenance,
+            "mangohud".to_owned(),
+            val.to_string(),
+            source.clone(),
+        );
+    }
+    if let Some(cfg) = &layer.mangohud_config {
+        target.mangohud_config = Some(cfg.clone());
+        record(
+            provenance,
+            "mangohud_config".to_owned(),
+            cfg.clone(),
+            source.clone(),
+        );
+    }
+
+    if let Some(gs) = &layer.gamescope {
+        record_gamescope_provenance(gs, source, provenance);
+        target.gamescope = Some(match &target.gamescope {
+            Some(existing) => existing.merge(gs),
+            None => gs.clone(),
+        });
+    }
+
+    target.pre_hooks.extend(layer.pre_hooks.iter().cloned());
+    target.post_hooks.extend(layer.post_hooks.iter().cloned());
+}
+
+fn wrap_pipeline(
+    config: &Config,
+    effective: &mut Profile,
+    mut argv: Vec<String>,
+    matched_game: Option<&str>,
+    target_program: &str,
+    scope_id: Option<&str>,
+    provenance: &mut BTreeMap<String, ProvenanceEntry>,
+) -> Vec<String> {
+    if effective.mangohud == Some(true) {
+        if let Some(cfg) = &effective.mangohud_config
+            && !effective.env.contains_key("MANGOHUD_CONFIG")
+        {
+            effective
+                .env
+                .insert("MANGOHUD_CONFIG".to_owned(), cfg.clone());
+            record(
+                provenance,
+                "env.MANGOHUD_CONFIG".to_owned(),
+                cfg.clone(),
+                SettingSource::Derived("mangohud_config".to_owned()),
+            );
+        }
+        let mut wrapped = vec![config.tools.mangohud_bin().to_owned()];
+        wrapped.extend(argv);
+        argv = wrapped;
+    }
+
+    if let Some(gs) = &effective.gamescope
+        && gs.enabled == Some(true)
+    {
+        let mut gs_cmd = build_gamescope_argv(config, gs, &mut effective.env, provenance);
+        gs_cmd.push("--".to_owned());
+        gs_cmd.extend(argv);
+        argv = gs_cmd;
+    }
+
+    if effective.gamemode == Some(true) {
+        let mut wrapped = vec![config.tools.gamemoderun_bin().to_owned()];
+        wrapped.extend(argv);
+        argv = wrapped;
+    }
+
+    if effective.systemd_scope == Some(true) {
+        let slug = sanitize_unit_slug(matched_game.unwrap_or_else(|| basename(target_program)));
+        let unit = match scope_id {
+            Some(id) if !id.is_empty() => format!("rigg-{slug}-{id}.scope"),
+            _ => format!("rigg-{slug}.scope"),
+        };
+        let mut wrapped = vec![
+            config.tools.systemd_run_bin().to_owned(),
+            "--user".to_owned(),
+            "--scope".to_owned(),
+            format!("--unit={unit}"),
+            "--".to_owned(),
+        ];
+        wrapped.extend(argv);
+        argv = wrapped;
+    }
+
+    argv
+}
+
+fn record_gamescope_provenance(
+    gs: &GamescopeConfig,
+    source: &SettingSource,
+    provenance: &mut BTreeMap<String, ProvenanceEntry>,
+) {
+    if let Some(val) = gs.enabled {
+        record(
+            provenance,
+            "gamescope.enabled".to_owned(),
+            val.to_string(),
+            source.clone(),
+        );
+    }
+    if let Some(val) = gs.width {
+        record(
+            provenance,
+            "gamescope.width".to_owned(),
+            val.to_string(),
+            source.clone(),
+        );
+    }
+    if let Some(val) = gs.height {
+        record(
+            provenance,
+            "gamescope.height".to_owned(),
+            val.to_string(),
+            source.clone(),
+        );
+    }
+    if let Some(val) = gs.refresh {
+        record(
+            provenance,
+            "gamescope.refresh".to_owned(),
+            val.to_string(),
+            source.clone(),
+        );
+    }
+    if let Some(val) = gs.fullscreen {
+        record(
+            provenance,
+            "gamescope.fullscreen".to_owned(),
+            val.to_string(),
+            source.clone(),
+        );
+    }
+    if let Some(val) = gs.hdr {
+        record(
+            provenance,
+            "gamescope.hdr".to_owned(),
+            val.to_string(),
+            source.clone(),
+        );
+    }
+}
+
+fn build_gamescope_argv(
+    config: &Config,
+    gs: &GamescopeConfig,
+    env: &mut BTreeMap<String, String>,
+    provenance: &mut BTreeMap<String, ProvenanceEntry>,
+) -> Vec<String> {
+    let mut cmd = vec![config.tools.gamescope_bin().to_owned()];
+
+    let width = gs.width.or(config.display.width);
+    if gs.width.is_none()
+        && let Some(val) = width
+    {
+        record(
+            provenance,
+            "gamescope.width".to_owned(),
+            val.to_string(),
+            SettingSource::HostDisplay,
+        );
+    }
+    if let Some(val) = width {
+        cmd.push("-W".to_owned());
+        cmd.push(val.to_string());
+    }
+
+    let height = gs.height.or(config.display.height);
+    if gs.height.is_none()
+        && let Some(val) = height
+    {
+        record(
+            provenance,
+            "gamescope.height".to_owned(),
+            val.to_string(),
+            SettingSource::HostDisplay,
+        );
+    }
+    if let Some(val) = height {
+        cmd.push("-H".to_owned());
+        cmd.push(val.to_string());
+    }
+
+    let refresh = gs.refresh.or(config.display.refresh);
+    if gs.refresh.is_none()
+        && let Some(val) = refresh
+    {
+        record(
+            provenance,
+            "gamescope.refresh".to_owned(),
+            val.to_string(),
+            SettingSource::HostDisplay,
+        );
+    }
+    if let Some(val) = refresh {
+        cmd.push("-r".to_owned());
+        cmd.push(val.to_string());
+    }
+
+    if gs.fullscreen.unwrap_or(true) {
+        cmd.push("-f".to_owned());
+    }
+
+    let hdr = gs.hdr.or(config.display.hdr).unwrap_or(false);
+    if gs.hdr.is_none() && hdr {
+        record(
+            provenance,
+            "gamescope.hdr".to_owned(),
+            "true".to_owned(),
+            SettingSource::HostDisplay,
+        );
+    }
+    if hdr {
+        cmd.push("--hdr-enabled".to_owned());
+        if !env.contains_key("ENABLE_HDR_WSI") {
+            env.insert("ENABLE_HDR_WSI".to_owned(), "1".to_owned());
+            record(
+                provenance,
+                "env.ENABLE_HDR_WSI".to_owned(),
+                "1".to_owned(),
+                SettingSource::Derived("gamescope.hdr".to_owned()),
+            );
+        }
+    }
+
+    cmd.extend(gs.extra_args.iter().cloned());
+    cmd
+}
+
+fn record(
+    provenance: &mut BTreeMap<String, ProvenanceEntry>,
+    key: String,
+    value: String,
+    source: SettingSource,
+) {
+    provenance.insert(key.clone(), ProvenanceEntry { key, value, source });
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn sanitize_unit_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "game".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DisplayConfig, GameConfig, ToolsConfig};
+
+    fn sample_config() -> Config {
+        let mut config = Config {
+            tools: ToolsConfig {
+                systemd_run: Some("/run/current-system/sw/bin/systemd-run".into()),
+                gamemoderun: Some("/nix/store/gm/bin/gamemoderun".into()),
+                gamescope: Some("/nix/store/gs/bin/gamescope".into()),
+                mangohud: Some("/nix/store/mh/bin/mangohud".into()),
+                umu_run: None,
+            },
+            display: DisplayConfig {
+                width: Some(3440),
+                height: Some(1440),
+                refresh: Some(165),
+                hdr: Some(true),
+            },
+            default_profiles: vec!["base".into()],
+            ..Config::default()
+        };
+
+        config.profiles.insert(
+            "base".into(),
+            Profile {
+                systemd_scope: Some(true),
+                gamemode: Some(true),
+                mangohud: Some(true),
+                mangohud_config: Some("fps_only".into()),
+                ..Profile::default()
+            },
+        );
+        config.profiles.insert(
+            "hdr".into(),
+            Profile {
+                gamescope: Some(GamescopeConfig {
+                    enabled: Some(true),
+                    hdr: Some(true),
+                    ..GamescopeConfig::default()
+                }),
+                ..Profile::default()
+            },
+        );
+        config.games.insert(
+            "elden-ring".into(),
+            GameConfig {
+                steam_app_id: Some(1_245_620),
+                profiles: vec!["hdr".into()],
+                overrides: Profile {
+                    env: BTreeMap::from([("PROTON_ENABLE_NVAPI".into(), "1".into())]),
+                    ..Profile::default()
+                },
+                ..GameConfig::default()
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn builds_ordered_pipeline_with_steam_app_id_match() {
+        let config = sample_config();
+        let req = PlanRequest {
+            command: vec!["/games/elden.exe".into(), "--fast".into()],
+            steam_app_id: Some(1_245_620),
+            scope_id: Some("42".into()),
+            ..PlanRequest::default()
+        };
+
+        let plan = build_launch_plan(&config, &req).unwrap();
+        assert_eq!(plan.matched_game.as_deref(), Some("elden-ring"));
+        assert_eq!(plan.active_profiles, vec!["base", "hdr"]);
+        assert_eq!(plan.program, "/run/current-system/sw/bin/systemd-run");
+        assert_eq!(
+            plan.args,
+            vec![
+                "--user",
+                "--scope",
+                "--unit=rigg-elden-ring-42.scope",
+                "--",
+                "/nix/store/gm/bin/gamemoderun",
+                "/nix/store/gs/bin/gamescope",
+                "-W",
+                "3440",
+                "-H",
+                "1440",
+                "-r",
+                "165",
+                "-f",
+                "--hdr-enabled",
+                "--",
+                "/nix/store/mh/bin/mangohud",
+                "/games/elden.exe",
+                "--fast",
+            ]
+        );
+        assert_eq!(
+            plan.env.get("ENABLE_HDR_WSI").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            plan.env.get("PROTON_ENABLE_NVAPI").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            plan.env.get("MANGOHUD_CONFIG").map(String::as_str),
+            Some("fps_only")
+        );
+    }
+
+    #[test]
+    fn cli_minus_profile_removes_default_profile() {
+        let config = sample_config();
+        let req = PlanRequest {
+            command: vec!["glxgears".into()],
+            remove_profiles: vec!["base".into()],
+            ..PlanRequest::default()
+        };
+
+        let plan = build_launch_plan(&config, &req).unwrap();
+        assert_eq!(plan.active_profiles, Vec::<String>::new());
+        assert_eq!(plan.program, "glxgears");
+        assert_eq!(plan.args, Vec::<String>::new());
+    }
+}
