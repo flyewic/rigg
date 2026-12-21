@@ -6,6 +6,7 @@
 
 mod cli;
 mod completions;
+mod skill;
 
 use std::env;
 use std::path::Path;
@@ -18,13 +19,14 @@ use rigg_core::{
 };
 use rigg_engine::{
     ConfigPaths, DepsMutation, EngineError, WinetricksRuntime, apply_fix_to_overrides,
-    default_prefix_dir, discover_sniper_run, execute_plan, fetch_lutris_installers,
-    install_winetricks_deps, list_active_scopes, load_config, load_file, mutate_overrides_deps,
-    pick_deps_with_fzf, pick_game_with_fzf, search_lutris_games, spawn_shell, stop_scope,
-    sync_missing_prefix_deps,
+    default_log_dir, default_prefix_dir, discover_sniper_run, execute_plan_with_log,
+    fetch_lutris_installers, install_winetricks_deps, latest_game_log, list_active_scopes,
+    list_game_logs, list_logged_games, load_config, load_file, mutate_overrides_deps,
+    pick_deps_with_fzf, pick_game_with_fzf, prepare_run_log, search_lutris_games, spawn_shell,
+    stop_scope, sync_missing_prefix_deps,
 };
 
-use crate::cli::{Command, DepsCommand, FixesCommand, LaunchArgs, USAGE, parse_args};
+use crate::cli::{Command, DepsCommand, FixesCommand, LaunchArgs, LogsArgs, USAGE, parse_args};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -43,6 +45,10 @@ fn main() -> ExitCode {
         }
         Command::Version => {
             println!("rigg {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Command::Skill => {
+            print!("{}", skill::SKILL_MANUAL);
             ExitCode::SUCCESS
         }
         Command::Completions(shell) => {
@@ -65,6 +71,7 @@ fn main() -> ExitCode {
         } => run_exec(&game, &target, &extra_args, mode, launch),
         Command::Deps(deps_cmd) => run_deps(deps_cmd),
         Command::Fixes(fixes_cmd) => run_fixes(fixes_cmd),
+        Command::Logs(logs_args) => run_logs(&logs_args),
         Command::ExportNix { game, file } => run_export_nix(game.as_deref(), file.as_deref()),
         Command::Explain {
             launch,
@@ -271,7 +278,8 @@ fn run_exec(
         }
     };
 
-    match execute_plan(&plan) {
+    let log_path = prepare_optional_log(&plan);
+    match execute_plan_with_log(&plan, log_path.as_deref()) {
         Ok(outcome) => ExitCode::from(u8::try_from(outcome.exit_code).unwrap_or(1)),
         Err(err) => {
             report_engine_error(&err);
@@ -555,6 +563,93 @@ fn run_deps_pick(game: Option<&str>, install: bool) -> ExitCode {
     run_deps_add(&selected_game, &picked, install)
 }
 
+fn run_logs(args: &LogsArgs) -> ExitCode {
+    let Some(base_dir) = default_log_dir() else {
+        eprintln!("rigg: could not determine log directory (set RIGG_LOG_DIR)");
+        return ExitCode::FAILURE;
+    };
+
+    let Some(game) = &args.game else {
+        match list_logged_games(&base_dir) {
+            Ok(games) if games.is_empty() => {
+                println!("No game logs recorded in {}.", base_dir.display());
+                return ExitCode::SUCCESS;
+            }
+            Ok(games) => {
+                for (slug, count) in games {
+                    println!("{slug}\t({count} run(s))");
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("rigg: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    if args.list {
+        match list_game_logs(&base_dir, game) {
+            Ok(files) if files.is_empty() => {
+                println!("No logs found for `{game}`.");
+                return ExitCode::SUCCESS;
+            }
+            Ok(files) => {
+                for file in files {
+                    println!("{}", file.display());
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("rigg: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let latest = match latest_game_log(&base_dir, game) {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            eprintln!("rigg: no logs found for `{game}`");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if args.path_only {
+        println!("{}", latest.display());
+        return ExitCode::SUCCESS;
+    }
+
+    let contents = match std::fs::read_to_string(&latest) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("rigg: failed to read `{}`: {err}", latest.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(limit) = args.tail_lines {
+        let lines: Vec<&str> = contents.lines().collect();
+        let start = lines.len().saturating_sub(limit);
+        for line in lines.get(start..).unwrap_or(&[]) {
+            println!("{line}");
+        }
+    } else {
+        print!("{contents}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn prepare_optional_log(plan: &LaunchPlan) -> Option<std::path::PathBuf> {
+    let base_dir = default_log_dir()?;
+    let label = plan.matched_game.as_deref().unwrap_or(&plan.program);
+    prepare_run_log(&base_dir, label).ok()
+}
+
 fn run_fixes(cmd: FixesCommand) -> ExitCode {
     match cmd {
         FixesCommand::List => {
@@ -822,7 +917,13 @@ fn run_steam_compat(verb: &str, command: &[String]) -> ExitCode {
         }
     }
 
-    match execute_plan(&plan.launch) {
+    let log_path = if plan.is_game_launch {
+        prepare_optional_log(&plan.launch)
+    } else {
+        None
+    };
+
+    match execute_plan_with_log(&plan.launch, log_path.as_deref()) {
         Ok(outcome) => {
             for err in &outcome.companion_errors {
                 eprintln!("rigg: {err}");
@@ -946,7 +1047,8 @@ fn run_launch(launch: LaunchArgs) -> ExitCode {
         }
     };
 
-    match execute_plan(&plan) {
+    let log_path = prepare_optional_log(&plan);
+    match execute_plan_with_log(&plan, log_path.as_deref()) {
         Ok(outcome) => {
             for err in &outcome.companion_errors {
                 eprintln!("rigg: {err}");

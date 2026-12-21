@@ -64,6 +64,15 @@ pub(crate) enum FixesCommand {
     },
 }
 
+/// Subcommands / options for `rigg logs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LogsArgs {
+    pub(crate) game: Option<String>,
+    pub(crate) list: bool,
+    pub(crate) path_only: bool,
+    pub(crate) tail_lines: Option<usize>,
+}
+
 /// Parsed top-level command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -89,6 +98,7 @@ pub(crate) enum Command {
     },
     Deps(DepsCommand),
     Fixes(FixesCommand),
+    Logs(LogsArgs),
     ExportNix {
         game: Option<String>,
         file: Option<PathBuf>,
@@ -105,6 +115,7 @@ pub(crate) enum Command {
         query: String,
     },
     Completions(Shell),
+    Skill,
     Help,
     Version,
 }
@@ -132,6 +143,7 @@ USAGE:
   rigg fixes show <SLUG|APPID>
   rigg fixes apply <SLUG|APPID> [--as <GAME>]
   rigg fixes lookup <QUERY> [--apply <GAME>]
+  rigg logs [GAME] [--list] [--path] [-n <LINES>]
   rigg export-nix [GAME] [--file <PATH>]
   rigg validate [--partial] [PATH]
   rigg profiles
@@ -140,6 +152,7 @@ USAGE:
   rigg ps
   rigg kill <scope-or-query>
   rigg completions <bash|zsh|fish>
+  rigg --skill
 
 LAUNCH OPTIONS:
   +<profile>            Enable a named profile for this launch
@@ -164,6 +177,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
     match first {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
+        "--skill" => Ok(Command::Skill),
         "run" => parse_run(args.get(1..).unwrap_or(&[])),
         "explain" => parse_explain(args.get(1..).unwrap_or(&[])),
         "steam-compat" => parse_steam_compat(args.get(1..).unwrap_or(&[])),
@@ -171,6 +185,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
         "exec" => parse_exec(args.get(1..).unwrap_or(&[])),
         "deps" => parse_deps(args.get(1..).unwrap_or(&[])),
         "fixes" => parse_fixes(args.get(1..).unwrap_or(&[])),
+        "logs" => parse_logs(args.get(1..).unwrap_or(&[])),
         "export-nix" => parse_export_nix(args.get(1..).unwrap_or(&[])),
         "validate" => parse_validate(args.get(1..).unwrap_or(&[])),
         "profiles" => parse_no_args("profiles", args.get(1..).unwrap_or(&[]), Command::Profiles),
@@ -267,6 +282,46 @@ fn parse_steam_compat(args: &[String]) -> Result<Command, String> {
         verb: verb.clone(),
         command: command.to_vec(),
     })
+}
+
+fn parse_logs(args: &[String]) -> Result<Command, String> {
+    let mut parsed = LogsArgs::default();
+    let mut idx = 0;
+    while let Some(arg) = args.get(idx) {
+        if is_help_flag(arg) {
+            return Ok(Command::Help);
+        }
+        if arg == "--list" || arg == "-l" {
+            parsed.list = true;
+            idx += 1;
+        } else if arg == "--path" {
+            parsed.path_only = true;
+            idx += 1;
+        } else if arg == "-n" || arg == "--lines" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err(format!("{arg} requires a line count"));
+            };
+            let n = val
+                .parse::<usize>()
+                .map_err(|err| format!("invalid line count `{val}`: {err}"))?;
+            parsed.tail_lines = Some(n);
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--lines=") {
+            let n = val
+                .parse::<usize>()
+                .map_err(|err| format!("invalid line count `{val}`: {err}"))?;
+            parsed.tail_lines = Some(n);
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `rigg logs`"));
+        } else if parsed.game.is_none() {
+            parsed.game = Some(arg.clone());
+            idx += 1;
+        } else {
+            return Err("usage: rigg logs [GAME] [--list] [--path] [-n <LINES>]".to_owned());
+        }
+    }
+    Ok(Command::Logs(parsed))
 }
 
 fn parse_fixes(args: &[String]) -> Result<Command, String> {

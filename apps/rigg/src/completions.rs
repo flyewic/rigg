@@ -5,7 +5,7 @@ use crate::cli::Shell;
 const BASH: &str = r#"_rigg_completions() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "run explain steam-compat shell exec deps fixes export-nix validate profiles runners games ps kill completions help version --help --version" -- "$cur") )
+        COMPREPLY=( $(compgen -W "run explain steam-compat shell exec deps fixes logs export-nix validate profiles runners games ps kill completions help version --skill --help --version" -- "$cur") )
     elif [[ "${COMP_WORDS[1]}" == "deps" && ${COMP_CWORD} -eq 2 ]]; then
         COMPREPLY=( $(compgen -W "add remove list sync catalog pick --install -i" -- "$cur") )
     elif [[ "${COMP_WORDS[1]}" == "fixes" && ${COMP_CWORD} -eq 2 ]]; then
@@ -52,6 +52,7 @@ _rigg() {
                 'exec:Run a companion or executable inside a game prefix'
                 'deps:Manage winetricks deps interactively (fzf) or directly'
                 'fixes:Browse, apply, or look up game fix recipes (built-in & Lutris)'
+                'logs:Inspect per-run captured game logs'
                 'export-nix:Export local overrides.toml as a Nix snippet'
                 'validate:Validate merged config or a specific JSON/TOML file'
                 'profiles:List configured profiles and host defaults'
@@ -122,6 +123,10 @@ complete -c rigg -n "__fish_use_subcommand" -f -a "fixes" -d "Browse, apply, or 
 complete -c rigg -n "__fish_seen_subcommand_from fixes; and not __fish_seen_subcommand_from list show apply lookup" -f -a "list show apply lookup"
 complete -c rigg -n "__fish_seen_subcommand_from fixes" -l as -r -d "Target game name in overrides.toml"
 complete -c rigg -n "__fish_seen_subcommand_from fixes" -l apply -r -d "Apply Lutris fix as game name"
+complete -c rigg -n "__fish_use_subcommand" -f -a "logs" -d "Inspect per-run captured game logs"
+complete -c rigg -n "__fish_seen_subcommand_from logs" -s l -l list -d "List recorded logs for a game"
+complete -c rigg -n "__fish_seen_subcommand_from logs" -l path -d "Print path to latest log file"
+complete -c rigg -n "__fish_seen_subcommand_from logs" -s n -l lines -r -d "Show last N lines"
 complete -c rigg -n "__fish_use_subcommand" -f -a "export-nix" -d "Export local overrides.toml as a Nix snippet"
 complete -c rigg -n "__fish_use_subcommand" -f -a "validate" -d "Validate merged config or a specific file"
 complete -c rigg -n "__fish_use_subcommand" -f -a "profiles" -d "List configured profiles and host defaults"

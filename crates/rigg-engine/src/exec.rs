@@ -1,7 +1,10 @@
 //! Process execution, signal forwarding, process-group companion teardown, and hooks.
 
+use std::fs::File;
+use std::io::{self, Write as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-use std::process::{Child, Command, ExitStatus};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -42,6 +45,18 @@ struct CompanionState {
 ///
 /// Returns [`EngineError`] if a pre-hook fails or the target program cannot be spawned.
 pub fn execute_plan(plan: &LaunchPlan) -> Result<ExecutionOutcome, EngineError> {
+    execute_plan_with_log(plan, None)
+}
+
+/// Executes `plan`, optionally teeing stdout/stderr and a launch header to `log_path`.
+///
+/// # Errors
+///
+/// Returns [`EngineError`] if a pre-hook fails or the target program cannot be spawned.
+pub fn execute_plan_with_log(
+    plan: &LaunchPlan,
+    log_path: Option<&Path>,
+) -> Result<ExecutionOutcome, EngineError> {
     for hook in &plan.pre_hooks {
         run_hook(hook, plan).map_err(|detail| EngineError::PreHookFailed {
             command: hook.clone(),
@@ -49,15 +64,8 @@ pub fn execute_plan(plan: &LaunchPlan) -> Result<ExecutionOutcome, EngineError> 
         })?;
     }
 
-    let mut cmd = Command::new(&plan.program);
-    cmd.args(&plan.args);
-    if let Some(dir) = &plan.working_dir {
-        cmd.current_dir(dir);
-    }
-    for key in &plan.unset_env {
-        cmd.env_remove(key);
-    }
-    cmd.envs(&plan.env);
+    let log_writer = log_path.and_then(|path| open_log_file(path, plan));
+    let mut cmd = build_main_command(plan, log_path, log_writer.is_some());
 
     let mut main_child = match cmd.spawn() {
         Ok(child) => child,
@@ -70,6 +78,8 @@ pub fn execute_plan(plan: &LaunchPlan) -> Result<ExecutionOutcome, EngineError> 
             });
         }
     };
+
+    let tee_threads = spawn_tee_threads(&mut main_child, log_writer.as_ref());
 
     let state = Arc::new((
         Mutex::new(CompanionState {
@@ -109,6 +119,10 @@ pub fn execute_plan(plan: &LaunchPlan) -> Result<ExecutionOutcome, EngineError> 
 
     let wait_result = wait_with_signal_forwarding(&mut main_child);
 
+    for handle in tee_threads {
+        drop(handle.join());
+    }
+
     if let Ok(mut guard) = state.0.lock() {
         guard.exited = true;
     }
@@ -140,7 +154,94 @@ pub fn execute_plan(plan: &LaunchPlan) -> Result<ExecutionOutcome, EngineError> 
     })
 }
 
-fn wait_with_signal_forwarding(child: &mut Child) -> std::io::Result<ExitStatus> {
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "single flag controls stdio piping for log teeing"
+)]
+fn build_main_command(plan: &LaunchPlan, log_path: Option<&Path>, pipe_stdio: bool) -> Command {
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&plan.args);
+    if let Some(dir) = &plan.working_dir {
+        cmd.current_dir(dir);
+    }
+    for key in &plan.unset_env {
+        cmd.env_remove(key);
+    }
+    cmd.envs(&plan.env);
+    if let Some(path) = log_path
+        && plan.env.get("PROTON_LOG").is_some_and(|v| v == "1")
+        && !plan.env.contains_key("PROTON_LOG_DIR")
+        && let Some(dir) = path.parent()
+    {
+        cmd.env("PROTON_LOG_DIR", dir);
+    }
+    if pipe_stdio {
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+    }
+    cmd
+}
+
+fn spawn_tee_threads(
+    main_child: &mut Child,
+    log_writer: Option<&Arc<Mutex<File>>>,
+) -> Vec<thread::JoinHandle<()>> {
+    let mut handles = Vec::new();
+    let Some(writer) = log_writer else {
+        return handles;
+    };
+    if let Some(stdout) = main_child.stdout.take() {
+        let log_ref = Arc::clone(writer);
+        handles.push(thread::spawn(move || {
+            tee_stream(stdout, io::stdout(), &log_ref);
+        }));
+    }
+    if let Some(stderr) = main_child.stderr.take() {
+        let log_ref = Arc::clone(writer);
+        handles.push(thread::spawn(move || {
+            tee_stream(stderr, io::stderr(), &log_ref);
+        }));
+    }
+    handles
+}
+
+fn open_log_file(path: &Path, plan: &LaunchPlan) -> Option<Arc<Mutex<File>>> {
+    let mut file = File::create(path).ok()?;
+    let header = format!(
+        "=== rigg launch ===\ngame: {}\nprofiles: {}\ncommand: {} {}\n===================\n",
+        plan.matched_game.as_deref().unwrap_or("(none)"),
+        if plan.active_profiles.is_empty() {
+            "(none)".to_owned()
+        } else {
+            plan.active_profiles.join(", ")
+        },
+        plan.program,
+        plan.args.join(" ")
+    );
+    drop(file.write_all(header.as_bytes()));
+    Some(Arc::new(Mutex::new(file)))
+}
+
+fn tee_stream<R: io::Read, W: io::Write>(mut reader: R, mut sink: W, log: &Arc<Mutex<File>>) {
+    let mut buf = [0_u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let Some(chunk) = buf.get(..n) else {
+                    break;
+                };
+                drop(sink.write_all(chunk));
+                drop(sink.flush());
+                if let Ok(mut file) = log.lock() {
+                    drop(file.write_all(chunk));
+                }
+            }
+        }
+    }
+}
+
+fn wait_with_signal_forwarding(child: &mut Child) -> io::Result<ExitStatus> {
     let term_flag = Arc::new(AtomicBool::new(false));
     let int_flag = Arc::new(AtomicBool::new(false));
     let term_id = signal_hook::flag::register(SIGTERM, Arc::clone(&term_flag)).ok();
@@ -244,7 +345,7 @@ fn run_hook(command: &str, plan: &LaunchPlan) -> Result<(), String> {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(command);
     if let Some(dir) = &plan.working_dir
-        && std::path::Path::new(dir).is_dir()
+        && Path::new(dir).is_dir()
     {
         cmd.current_dir(dir);
     }
