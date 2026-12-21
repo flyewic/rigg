@@ -5,7 +5,7 @@ use std::fmt;
 
 use thiserror::Error;
 
-use crate::config::{Config, GamescopeConfig, Profile};
+use crate::config::{CompanionConfig, Config, GamescopeConfig, Profile};
 
 /// Errors produced while planning a launch.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -89,6 +89,39 @@ pub struct PlanRequest {
     pub default_prefix_dir: Option<String>,
 }
 
+/// Controls whether `rigg exec` runs a target inside the game's Wine/Proton prefix or natively.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExecMode {
+    /// Use `umu-run` if the target is a Windows executable (`.exe`/`.bat`/`.msi`) or the game uses a runner.
+    #[default]
+    Auto,
+    /// Force execution inside the game's Wine/Proton prefix via `umu-run`.
+    InPrefix,
+    /// Force native Linux execution with the game's resolved environment.
+    Native,
+}
+
+/// A resolved companion process to launch alongside the main game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedCompanion {
+    /// Companion name from `game.companions`.
+    pub name: String,
+    /// Outer program to spawn (`umu-run` when in-prefix, or the companion's `exe` directly).
+    pub program: String,
+    /// Arguments passed to [`PlannedCompanion::program`].
+    pub args: Vec<String>,
+    /// Optional working directory for the companion process.
+    pub working_dir: Option<String>,
+    /// Environment variables for the companion (includes `WINEPREFIX`, `PROTONPATH`, `GAMEID`).
+    pub env: BTreeMap<String, String>,
+    /// Environment variables to unset.
+    pub unset_env: Vec<String>,
+    /// Delay in milliseconds after the main game starts before spawning.
+    pub delay_ms: u64,
+    /// Whether to terminate the companion when the main game exits.
+    pub kill_on_exit: bool,
+}
+
 /// Complete, ready-to-execute launch plan assembled by `rigg-core`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchPlan {
@@ -106,6 +139,10 @@ pub struct LaunchPlan {
     pub pre_hooks: Vec<String>,
     /// Shell commands to run after the game exits.
     pub post_hooks: Vec<String>,
+    /// Winetricks dependency verbs resolved from active profiles and game overrides.
+    pub deps: Vec<String>,
+    /// Auto-start companion processes launched alongside the main game.
+    pub companions: Vec<PlannedCompanion>,
     /// Matched game key from `config.games`, if any.
     pub matched_game: Option<String>,
     /// Final ordered list of active profile names.
@@ -185,6 +222,11 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
         );
     }
 
+    let companions = matched_game
+        .as_deref()
+        .and_then(|name| config.games.get(name))
+        .map_or_default(|game| plan_auto_companions(config, game, &effective));
+
     command_line = wrap_pipeline(
         config,
         &mut effective,
@@ -209,10 +251,188 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
         unset_env: effective.unset_env,
         pre_hooks: effective.pre_hooks,
         post_hooks: effective.post_hooks,
+        deps: effective.deps,
+        companions,
         matched_game,
         active_profiles,
         provenance: provenance.into_values().collect(),
     })
+}
+
+/// Builds a [`LaunchPlan`] for spawning an app (trainer, mod manager, installer, or named companion)
+/// inside a game's resolved Wine/Proton prefix & environment without wrapping in `gamescope`/`mangohud`.
+///
+/// # Errors
+///
+/// Returns [`PlanError`] if `game` does not exist or a referenced profile/runner is unknown.
+pub fn build_exec_plan(
+    config: &Config,
+    req: &PlanRequest,
+    game_name: &str,
+    target: &str,
+    extra_args: &[String],
+    mode: ExecMode,
+) -> Result<LaunchPlan, PlanError> {
+    let Some(game) = config.games.get(game_name) else {
+        return Err(PlanError::UnknownGame(game_name.to_owned()));
+    };
+
+    let active_profiles = resolve_profile_list(config, req, Some(game_name))?;
+    let mut provenance: BTreeMap<String, ProvenanceEntry> = BTreeMap::new();
+    let mut effective = Profile::default();
+
+    for profile_name in &active_profiles {
+        let Some(profile) = config.profiles.get(profile_name) else {
+            return Err(PlanError::UnknownProfile(profile_name.clone()));
+        };
+        apply_profile(
+            &mut effective,
+            profile,
+            &SettingSource::Profile(profile_name.clone()),
+            &mut provenance,
+        );
+    }
+
+    apply_profile(
+        &mut effective,
+        &game.overrides,
+        &SettingSource::Game(game_name.to_owned()),
+        &mut provenance,
+    );
+
+    drop(apply_umu_runner(
+        config,
+        req,
+        game_name,
+        game,
+        &mut effective,
+        Vec::new(),
+        false,
+        &mut provenance,
+    )?);
+
+    for (key, value) in &req.extra_env {
+        effective.env.insert(key.clone(), value.clone());
+        record(
+            &mut provenance,
+            format!("env.{key}"),
+            value.clone(),
+            SettingSource::Cli,
+        );
+    }
+
+    let (exe, mut cmd_args, working_dir, in_prefix) =
+        if let Some(companion) = game.companions.get(target) {
+            for (key, value) in &companion.env {
+                effective.env.insert(key.clone(), value.clone());
+            }
+            let mut args = companion.args.clone();
+            args.extend(extra_args.iter().cloned());
+            let dir = companion
+                .working_dir
+                .clone()
+                .or_else(|| parent_dir(&companion.exe));
+            let use_prefix = resolve_in_prefix(mode, companion.in_prefix, &companion.exe, game);
+            (companion.exe.clone(), args, dir, use_prefix)
+        } else {
+            let dir = parent_dir(target);
+            let use_prefix = resolve_in_prefix(mode, None, target, game);
+            (target.to_owned(), extra_args.to_vec(), dir, use_prefix)
+        };
+
+    let (program, args) = if in_prefix {
+        let mut umu_args = vec![exe];
+        umu_args.extend(cmd_args);
+        (config.tools.umu_run_bin().to_owned(), umu_args)
+    } else {
+        (exe, std::mem::take(&mut cmd_args))
+    };
+
+    Ok(LaunchPlan {
+        program,
+        args,
+        working_dir,
+        env: effective.env,
+        unset_env: effective.unset_env,
+        pre_hooks: Vec::new(),
+        post_hooks: Vec::new(),
+        deps: effective.deps,
+        companions: Vec::new(),
+        matched_game: Some(game_name.to_owned()),
+        active_profiles,
+        provenance: provenance.into_values().collect(),
+    })
+}
+
+fn plan_auto_companions(
+    config: &Config,
+    game: &crate::config::GameConfig,
+    effective: &Profile,
+) -> Vec<PlannedCompanion> {
+    let mut out = Vec::new();
+    for (name, companion) in &game.companions {
+        if !companion.auto_start {
+            continue;
+        }
+        out.push(plan_companion(config, game, effective, name, companion));
+    }
+    out
+}
+
+fn plan_companion(
+    config: &Config,
+    game: &crate::config::GameConfig,
+    effective: &Profile,
+    name: &str,
+    companion: &CompanionConfig,
+) -> PlannedCompanion {
+    let mut env = effective.env.clone();
+    for (key, value) in &companion.env {
+        env.insert(key.clone(), value.clone());
+    }
+
+    let in_prefix = resolve_in_prefix(ExecMode::Auto, companion.in_prefix, &companion.exe, game);
+    let (program, args) = if in_prefix {
+        let mut umu_args = vec![companion.exe.clone()];
+        umu_args.extend(companion.args.iter().cloned());
+        (config.tools.umu_run_bin().to_owned(), umu_args)
+    } else {
+        (companion.exe.clone(), companion.args.clone())
+    };
+
+    PlannedCompanion {
+        name: name.to_owned(),
+        program,
+        args,
+        working_dir: companion
+            .working_dir
+            .clone()
+            .or_else(|| parent_dir(&companion.exe)),
+        env,
+        unset_env: effective.unset_env.clone(),
+        delay_ms: companion.delay_ms,
+        kill_on_exit: companion.kill_on_exit,
+    }
+}
+
+fn resolve_in_prefix(
+    mode: ExecMode,
+    companion_in_prefix: Option<bool>,
+    exe: &str,
+    game: &crate::config::GameConfig,
+) -> bool {
+    match mode {
+        ExecMode::InPrefix => true,
+        ExecMode::Native => false,
+        ExecMode::Auto => companion_in_prefix.unwrap_or_else(|| {
+            let is_win_ext = std::path::Path::new(exe).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("exe")
+                    || ext.eq_ignore_ascii_case("bat")
+                    || ext.eq_ignore_ascii_case("msi")
+            });
+            is_win_ext || game.runner.is_some() || game.umu_id.is_some()
+        }),
+    }
 }
 
 fn resolve_target(
@@ -495,6 +715,18 @@ fn apply_profile(
         });
     }
 
+    for verb in &layer.deps {
+        if !target.deps.contains(verb) {
+            target.deps.push(verb.clone());
+        }
+        record(
+            provenance,
+            format!("deps.{verb}"),
+            "required".to_owned(),
+            source.clone(),
+        );
+    }
+
     target.pre_hooks.extend(layer.pre_hooks.iter().cloned());
     target.post_hooks.extend(layer.post_hooks.iter().cloned());
 }
@@ -748,6 +980,8 @@ mod tests {
                 gamescope: Some("/nix/store/gs/bin/gamescope".into()),
                 mangohud: Some("/nix/store/mh/bin/mangohud".into()),
                 umu_run: None,
+                winetricks: None,
+                fzf: None,
             },
             display: DisplayConfig {
                 width: Some(3440),

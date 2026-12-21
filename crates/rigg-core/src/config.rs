@@ -124,6 +124,10 @@ pub struct ToolsConfig {
     pub mangohud: Option<String>,
     /// Path to `umu-run`.
     pub umu_run: Option<String>,
+    /// Path to `winetricks`.
+    pub winetricks: Option<String>,
+    /// Path to `fzf`.
+    pub fzf: Option<String>,
 }
 
 impl ToolsConfig {
@@ -152,6 +156,16 @@ impl ToolsConfig {
         self.umu_run.as_deref().unwrap_or("umu-run")
     }
 
+    /// Returns the configured path for `winetricks`, falling back to `"winetricks"`.
+    pub fn winetricks_bin(&self) -> &str {
+        self.winetricks.as_deref().unwrap_or("winetricks")
+    }
+
+    /// Returns the configured path for `fzf`, falling back to `"fzf"`.
+    pub fn fzf_bin(&self) -> &str {
+        self.fzf.as_deref().unwrap_or("fzf")
+    }
+
     fn merge(&self, overlay: &Self) -> Self {
         Self {
             systemd_run: overlay
@@ -165,6 +179,11 @@ impl ToolsConfig {
             gamescope: overlay.gamescope.clone().or_else(|| self.gamescope.clone()),
             mangohud: overlay.mangohud.clone().or_else(|| self.mangohud.clone()),
             umu_run: overlay.umu_run.clone().or_else(|| self.umu_run.clone()),
+            winetricks: overlay
+                .winetricks
+                .clone()
+                .or_else(|| self.winetricks.clone()),
+            fzf: overlay.fzf.clone().or_else(|| self.fzf.clone()),
         }
     }
 }
@@ -260,6 +279,8 @@ pub struct Profile {
     pub mangohud_config: Option<String>,
     /// `gamescope` wrapper configuration.
     pub gamescope: Option<GamescopeConfig>,
+    /// Winetricks dependency verbs to install into the game's prefix (e.g. `"vcrun2022"`).
+    pub deps: Vec<String>,
     /// Shell commands executed before the game launches.
     pub pre_hooks: Vec<String>,
     /// Shell commands executed after the game exits.
@@ -289,6 +310,13 @@ impl Profile {
             (None, None) => None,
         };
 
+        let mut deps = self.deps.clone();
+        for verb in &overlay.deps {
+            if !deps.contains(verb) {
+                deps.push(verb.clone());
+            }
+        }
+
         let mut pre_hooks = self.pre_hooks.clone();
         pre_hooks.extend(overlay.pre_hooks.iter().cloned());
 
@@ -306,8 +334,47 @@ impl Profile {
                 .clone()
                 .or_else(|| self.mangohud_config.clone()),
             gamescope,
+            deps,
             pre_hooks,
             post_hooks,
+        }
+    }
+}
+
+/// A companion app (mod manager, trainer, overlay, etc.) attached to a game.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompanionConfig {
+    /// Executable path (Windows `.exe` or native Linux binary).
+    pub exe: String,
+    /// Arguments passed to the companion executable.
+    pub args: Vec<String>,
+    /// Optional working directory (defaults to `exe`'s parent directory).
+    pub working_dir: Option<String>,
+    /// Launch automatically alongside the main game (set `false` for on-demand tools like MO2).
+    pub auto_start: bool,
+    /// Run inside the game's Wine/Proton prefix via `umu-run` (shares wineserver & memory).
+    /// When omitted, defaults to `true` for `.exe`/`.bat`/`.msi` or games using a runner.
+    pub in_prefix: Option<bool>,
+    /// Optional delay in milliseconds after the main game starts before launching.
+    pub delay_ms: u64,
+    /// Terminate the companion when the main game exits (default `true`).
+    pub kill_on_exit: bool,
+    /// Extra environment variables for this companion.
+    pub env: BTreeMap<String, String>,
+}
+
+impl Default for CompanionConfig {
+    fn default() -> Self {
+        Self {
+            exe: String::new(),
+            args: Vec::new(),
+            working_dir: None,
+            auto_start: true,
+            in_prefix: None,
+            delay_ms: 0,
+            kill_on_exit: true,
+            env: BTreeMap::new(),
         }
     }
 }
@@ -334,6 +401,8 @@ pub struct GameConfig {
     pub umu_id: Option<String>,
     /// Named profiles to apply for this game.
     pub profiles: Vec<String>,
+    /// Companion apps (trainers, mod managers, helpers) for this game.
+    pub companions: BTreeMap<String, CompanionConfig>,
     /// Inline overrides applied after all profiles.
     #[serde(flatten)]
     pub overrides: Profile,
@@ -351,6 +420,10 @@ impl GameConfig {
         } else {
             overlay.args.clone()
         };
+        let mut companions = self.companions.clone();
+        for (name, companion) in &overlay.companions {
+            companions.insert(name.clone(), companion.clone());
+        }
 
         Self {
             steam_app_id: overlay.steam_app_id.or(self.steam_app_id),
@@ -365,6 +438,7 @@ impl GameConfig {
             prefix: overlay.prefix.clone().or_else(|| self.prefix.clone()),
             umu_id: overlay.umu_id.clone().or_else(|| self.umu_id.clone()),
             profiles,
+            companions,
             overrides: self.overrides.merge(&overlay.overrides),
         }
     }

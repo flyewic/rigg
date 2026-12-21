@@ -49,6 +49,14 @@ pub enum ValidationError {
         /// Missing runner name.
         runner: String,
     },
+    /// A companion app has an empty executable path.
+    #[error("game `{game}` companion `{companion}` has an empty `exe`")]
+    EmptyCompanionExe {
+        /// Game key in `config.games`.
+        game: String,
+        /// Companion key in `game.companions`.
+        companion: String,
+    },
 }
 
 /// Validates `config`, returning all discovered [`ValidationError`]s.
@@ -96,6 +104,14 @@ pub fn validate_config(config: &Config) -> Result<(), Vec<ValidationError>> {
                 game: game_name.clone(),
                 runner: runner.clone(),
             });
+        }
+        for (companion_name, companion) in &game.companions {
+            if companion.exe.trim().is_empty() {
+                errors.push(ValidationError::EmptyCompanionExe {
+                    game: game_name.clone(),
+                    companion: companion_name.clone(),
+                });
+            }
         }
         if let Some(app_id) = game.steam_app_id {
             if let Some(first) = steam_ids.get(&app_id) {

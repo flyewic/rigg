@@ -12,14 +12,16 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use rigg_core::{
-    LaunchPlan, PlanRequest, build_launch_plan, export_config_nix, export_game_nix, validate_config,
+    CURATED_DEPS, ExecMode, LaunchPlan, PlanRequest, build_exec_plan, build_launch_plan,
+    export_config_nix, export_game_nix, validate_config,
 };
 use rigg_engine::{
-    ConfigPaths, default_prefix_dir, execute_plan, list_active_scopes, load_config, load_file,
-    spawn_shell, stop_scope,
+    ConfigPaths, DepsMutation, default_prefix_dir, execute_plan, install_winetricks_deps,
+    list_active_scopes, load_config, load_file, mutate_overrides_deps, pick_deps_with_fzf,
+    pick_game_with_fzf, spawn_shell, stop_scope,
 };
 
-use crate::cli::{Command, LaunchArgs, USAGE, parse_args};
+use crate::cli::{Command, DepsCommand, LaunchArgs, USAGE, parse_args};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -51,6 +53,14 @@ fn main() -> ExitCode {
         Command::Ps => run_ps(),
         Command::Kill { query } => run_kill(&query),
         Command::Shell { game, launch } => run_shell(&game, launch),
+        Command::Exec {
+            game,
+            target,
+            extra_args,
+            mode,
+            launch,
+        } => run_exec(&game, &target, &extra_args, mode, launch),
+        Command::Deps(deps_cmd) => run_deps(deps_cmd),
         Command::ExportNix { game, file } => run_export_nix(game.as_deref(), file.as_deref()),
         Command::Explain(launch) => run_explain(launch),
         Command::Run(launch) => run_launch(launch),
@@ -225,6 +235,280 @@ fn run_shell(game: &str, mut launch: LaunchArgs) -> ExitCode {
     }
 }
 
+fn run_exec(
+    game: &str,
+    target: &str,
+    extra_args: &[String],
+    mode: ExecMode,
+    launch: LaunchArgs,
+) -> ExitCode {
+    let loaded = match load_config(&ConfigPaths::discover()) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let req = to_plan_request(launch);
+    let plan = match build_exec_plan(&loaded.config, &req, game, target, extra_args, mode) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match execute_plan(&plan) {
+        Ok(outcome) => ExitCode::from(u8::try_from(outcome.exit_code).unwrap_or(1)),
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_deps(cmd: DepsCommand) -> ExitCode {
+    match cmd {
+        DepsCommand::Catalog => {
+            for entry in CURATED_DEPS {
+                println!(
+                    "{:<16} [{:<7}]  {}",
+                    entry.verb, entry.category, entry.description
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        DepsCommand::List { game } => run_deps_list(&game),
+        DepsCommand::Sync { game } => run_deps_sync(&game),
+        DepsCommand::Add {
+            game,
+            verbs,
+            install,
+        } => run_deps_add(&game, &verbs, install),
+        DepsCommand::Remove { game, verbs } => run_deps_remove(&game, &verbs),
+        DepsCommand::Pick { game, install } => run_deps_pick(game.as_deref(), install),
+    }
+}
+
+fn resolve_game_plan_for_env(
+    config: &rigg_core::Config,
+    game: &str,
+) -> Result<LaunchPlan, rigg_core::PlanError> {
+    let mut launch = LaunchArgs {
+        explicit_game: Some(game.to_owned()),
+        ..LaunchArgs::default()
+    };
+    let has_exe = config.games.get(game).is_some_and(|g| g.exe.is_some());
+    if !has_exe {
+        launch.command.push("sh".to_owned());
+    }
+    build_launch_plan(config, &to_plan_request(launch))
+}
+
+fn run_deps_list(game: &str) -> ExitCode {
+    let loaded = match load_config(&ConfigPaths::discover()) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let plan = match resolve_game_plan_for_env(&loaded.config, game) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if plan.deps.is_empty() {
+        println!("No deps configured for `{game}`.");
+    } else {
+        for dep in &plan.deps {
+            println!("{dep}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_deps_sync(game: &str) -> ExitCode {
+    let loaded = match load_config(&ConfigPaths::discover()) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let plan = match resolve_game_plan_for_env(&loaded.config, game) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if plan.deps.is_empty() {
+        println!("No deps configured for `{game}`.");
+        return ExitCode::SUCCESS;
+    }
+
+    let winetricks = loaded.config.tools.winetricks_bin();
+    println!(
+        "installing {} dep(s) for `{game}` via {winetricks}: {}",
+        plan.deps.len(),
+        plan.deps.join(", ")
+    );
+    match install_winetricks_deps(winetricks, &plan, &plan.deps) {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "CLI flag for optional immediate winetricks install"
+)]
+fn run_deps_add(game: &str, verbs: &[String], install: bool) -> ExitCode {
+    let paths = ConfigPaths::discover();
+    let Some(overrides_path) = &paths.user_overrides else {
+        eprintln!("rigg: could not determine overrides.toml path");
+        return ExitCode::FAILURE;
+    };
+
+    let added = match mutate_overrides_deps(overrides_path, game, verbs, DepsMutation::Add) {
+        Ok(added) => added,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if added.is_empty() {
+        println!("No new deps added for `{game}` (already present).");
+    } else {
+        println!(
+            "added deps for `{game}` in {}: {}",
+            overrides_path.display(),
+            added.join(", ")
+        );
+    }
+
+    if install {
+        let loaded = match load_config(&paths) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                eprintln!("rigg: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let plan = match resolve_game_plan_for_env(&loaded.config, game) {
+            Ok(plan) => plan,
+            Err(err) => {
+                eprintln!("rigg: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let winetricks = loaded.config.tools.winetricks_bin();
+        match install_winetricks_deps(winetricks, &plan, verbs) {
+            Ok(code) => return ExitCode::from(u8::try_from(code).unwrap_or(1)),
+            Err(err) => {
+                eprintln!("rigg: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if !added.is_empty() {
+        println!(
+            "Run `rigg deps sync {game}` to install, or `rigg export-nix {game}` to copy to Nix."
+        );
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn run_deps_remove(game: &str, verbs: &[String]) -> ExitCode {
+    let paths = ConfigPaths::discover();
+    let Some(overrides_path) = &paths.user_overrides else {
+        eprintln!("rigg: could not determine overrides.toml path");
+        return ExitCode::FAILURE;
+    };
+
+    match mutate_overrides_deps(overrides_path, game, verbs, DepsMutation::Remove) {
+        Ok(removed) if removed.is_empty() => {
+            println!("No matching deps removed for `{game}`.");
+            ExitCode::SUCCESS
+        }
+        Ok(removed) => {
+            println!(
+                "removed deps for `{game}` in {}: {}",
+                overrides_path.display(),
+                removed.join(", ")
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "CLI flag for optional immediate winetricks install"
+)]
+fn run_deps_pick(game: Option<&str>, install: bool) -> ExitCode {
+    let paths = ConfigPaths::discover();
+    let loaded = match load_config(&paths) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let fzf_bin = loaded.config.tools.fzf_bin();
+    let selected_game = if let Some(name) = game {
+        name.to_owned()
+    } else {
+        let games: Vec<String> = loaded.config.games.keys().cloned().collect();
+        if games.is_empty() {
+            eprintln!("rigg: no games configured yet; pass a game name: `rigg deps <game>`");
+            return ExitCode::FAILURE;
+        }
+        match pick_game_with_fzf(fzf_bin, &games) {
+            Ok(Some(chosen)) => chosen,
+            Ok(None) => return ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("rigg: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    let existing_deps =
+        resolve_game_plan_for_env(&loaded.config, &selected_game).map_or_default(|plan| plan.deps);
+
+    let picked = match pick_deps_with_fzf(fzf_bin, &selected_game, &existing_deps) {
+        Ok(verbs) => verbs,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if picked.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+
+    run_deps_add(&selected_game, &picked, install)
+}
+
 fn run_export_nix(game: Option<&str>, file: Option<&Path>) -> ExitCode {
     let paths = ConfigPaths::discover();
     let target_path = if let Some(explicit) = file {
@@ -339,6 +623,9 @@ fn run_launch(launch: LaunchArgs) -> ExitCode {
 
     match execute_plan(&plan) {
         Ok(outcome) => {
+            for err in &outcome.companion_errors {
+                eprintln!("rigg: {err}");
+            }
             for err in &outcome.post_hook_errors {
                 eprintln!("rigg: {err}");
             }
@@ -410,6 +697,25 @@ fn print_explain(loaded_files: &[std::path::PathBuf], plan: &LaunchPlan) {
 
     if !plan.unset_env.is_empty() {
         println!("unset_env: {}", plan.unset_env.join(", "));
+    }
+
+    if !plan.deps.is_empty() {
+        println!("deps: {}", plan.deps.join(", "));
+    }
+
+    if !plan.companions.is_empty() {
+        println!("companions:");
+        for companion in &plan.companions {
+            let mut argv = vec![shell_quote(&companion.program)];
+            argv.extend(companion.args.iter().map(|arg| shell_quote(arg)));
+            println!(
+                "  - {} (delay={}ms, kill_on_exit={}): {}",
+                companion.name,
+                companion.delay_ms,
+                companion.kill_on_exit,
+                argv.join(" ")
+            );
+        }
     }
 
     if !plan.pre_hooks.is_empty() {

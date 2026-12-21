@@ -1,8 +1,12 @@
 //! Process execution, environment application, and guaranteed post-hook teardown.
 
-use std::process::{Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
-use rigg_core::LaunchPlan;
+use rigg_core::{LaunchPlan, PlannedCompanion};
 
 use crate::EngineError;
 
@@ -13,9 +17,17 @@ pub struct ExecutionOutcome {
     pub exit_code: i32,
     /// Non-fatal errors reported by post-exit hooks.
     pub post_hook_errors: Vec<String>,
+    /// Non-fatal errors reported while spawning companion processes.
+    pub companion_errors: Vec<String>,
 }
 
-/// Executes `plan`, running pre-hooks, spawning the planned command, and always running post-hooks.
+struct RunningCompanion {
+    child: Child,
+    kill_on_exit: bool,
+}
+
+/// Executes `plan`, running pre-hooks, spawning the planned command (and any auto-start companions),
+/// and always running teardown and post-hooks.
 ///
 /// # Errors
 ///
@@ -30,7 +42,9 @@ pub fn execute_plan(plan: &LaunchPlan) -> Result<ExecutionOutcome, EngineError> 
 
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args);
-    if let Some(dir) = &plan.working_dir {
+    if let Some(dir) = &plan.working_dir
+        && std::path::Path::new(dir).is_dir()
+    {
         cmd.current_dir(dir);
     }
     for key in &plan.unset_env {
@@ -38,10 +52,51 @@ pub fn execute_plan(plan: &LaunchPlan) -> Result<ExecutionOutcome, EngineError> 
     }
     cmd.envs(&plan.env);
 
-    let spawn_result = cmd.status();
-    let post_hook_errors = run_post_hooks(&plan.post_hooks);
+    let spawn_result = cmd.spawn();
+    let mut main_child = match spawn_result {
+        Ok(child) => child,
+        Err(source) => {
+            let _post_errors = run_post_hooks(&plan.post_hooks);
+            return Err(EngineError::SpawnFailed {
+                program: plan.program.clone(),
+                source,
+            });
+        }
+    };
 
-    let status = spawn_result.map_err(|source| EngineError::SpawnFailed {
+    let game_exited = Arc::new(AtomicBool::new(false));
+    let running: Arc<Mutex<Vec<RunningCompanion>>> = Arc::new(Mutex::new(Vec::new()));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut delay_threads = Vec::new();
+
+    for companion in &plan.companions {
+        if companion.delay_ms == 0 {
+            spawn_companion_into(companion, &running, &errors);
+        } else {
+            let comp = companion.clone();
+            let exited = Arc::clone(&game_exited);
+            let running_ref = Arc::clone(&running);
+            let errors_ref = Arc::clone(&errors);
+            delay_threads.push(thread::spawn(move || {
+                if wait_delay_or_exit(comp.delay_ms, &exited) {
+                    spawn_companion_into(&comp, &running_ref, &errors_ref);
+                }
+            }));
+        }
+    }
+
+    let wait_result = main_child.wait();
+    game_exited.store(true, Ordering::SeqCst);
+
+    for handle in delay_threads {
+        drop(handle.join());
+    }
+
+    cleanup_companions(&running);
+    let post_hook_errors = run_post_hooks(&plan.post_hooks);
+    let companion_errors = errors.lock().map_or_default(|guard| guard.clone());
+
+    let status = wait_result.map_err(|source| EngineError::SpawnFailed {
         program: plan.program.clone(),
         source,
     })?;
@@ -49,7 +104,69 @@ pub fn execute_plan(plan: &LaunchPlan) -> Result<ExecutionOutcome, EngineError> 
     Ok(ExecutionOutcome {
         exit_code: status_to_code(status),
         post_hook_errors,
+        companion_errors,
     })
+}
+
+fn wait_delay_or_exit(delay_ms: u64, game_exited: &AtomicBool) -> bool {
+    let mut remaining = delay_ms;
+    while remaining > 0 {
+        if game_exited.load(Ordering::SeqCst) {
+            return false;
+        }
+        let step = remaining.min(100);
+        thread::sleep(Duration::from_millis(step));
+        remaining -= step;
+    }
+    !game_exited.load(Ordering::SeqCst)
+}
+
+fn spawn_companion_into(
+    companion: &PlannedCompanion,
+    running: &Arc<Mutex<Vec<RunningCompanion>>>,
+    errors: &Arc<Mutex<Vec<String>>>,
+) {
+    let mut cmd = Command::new(&companion.program);
+    cmd.args(&companion.args);
+    if let Some(dir) = &companion.working_dir
+        && std::path::Path::new(dir).is_dir()
+    {
+        cmd.current_dir(dir);
+    }
+    for key in &companion.unset_env {
+        cmd.env_remove(key);
+    }
+    cmd.envs(&companion.env);
+
+    match cmd.spawn() {
+        Ok(child) => {
+            if let Ok(mut guard) = running.lock() {
+                guard.push(RunningCompanion {
+                    child,
+                    kill_on_exit: companion.kill_on_exit,
+                });
+            }
+        }
+        Err(err) => {
+            if let Ok(mut guard) = errors.lock() {
+                guard.push(format!(
+                    "companion `{}` (`{}`) failed to spawn: {err}",
+                    companion.name, companion.program
+                ));
+            }
+        }
+    }
+}
+
+fn cleanup_companions(running: &Arc<Mutex<Vec<RunningCompanion>>>) {
+    if let Ok(mut guard) = running.lock() {
+        for item in guard.iter_mut() {
+            if item.kill_on_exit {
+                drop(item.child.kill());
+                drop(item.child.wait());
+            }
+        }
+    }
 }
 
 fn run_hook(command: &str) -> Result<(), String> {
@@ -208,6 +325,8 @@ mod tests {
             unset_env: Vec::new(),
             pre_hooks: Vec::new(),
             post_hooks: vec![format!("touch '{}'", marker.display())],
+            deps: Vec::new(),
+            companions: Vec::new(),
             matched_game: None,
             active_profiles: Vec::new(),
             provenance: Vec::new(),

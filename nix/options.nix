@@ -80,6 +80,11 @@ let
       default = null;
       description = "Gamescope wrapper settings.";
     };
+    deps = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = "Winetricks dependency verbs to install into the game's prefix (e.g. `vcrun2022`, `corefonts`).";
+    };
     preHooks = mkOption {
       type = types.listOf types.str;
       default = [ ];
@@ -91,6 +96,61 @@ let
       description = "Shell commands executed after exit.";
     };
   };
+
+  companionSubmodule = types.submodule {
+    options = {
+      exe = mkOption {
+        type = types.str;
+        description = "Executable path (Windows .exe or native Linux binary).";
+      };
+      args = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Arguments passed to the companion executable.";
+      };
+      workingDir = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional working directory (defaults to exe's parent directory).";
+      };
+      autoStart = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Launch automatically alongside the main game (false for on-demand tools like MO2).";
+      };
+      inPrefix = mkOption {
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Run inside the game's Wine/Proton prefix via umu-run (null = auto-detect).";
+      };
+      delayMs = mkOption {
+        type = types.ints.unsigned;
+        default = 0;
+        description = "Delay in milliseconds after the main game starts before launching.";
+      };
+      killOnExit = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Terminate the companion when the main game exits.";
+      };
+      env = mkOption {
+        type = types.attrsOf types.str;
+        default = { };
+        description = "Extra environment variables for this companion.";
+      };
+    };
+  };
+
+  serializeCompanion =
+    c:
+    dropNulls {
+      inherit (c) exe args env;
+      working_dir = c.workingDir;
+      auto_start = c.autoStart;
+      in_prefix = c.inPrefix;
+      delay_ms = c.delayMs;
+      kill_on_exit = c.killOnExit;
+    };
 
   runnerSubmodule = types.submodule {
     options = {
@@ -126,7 +186,12 @@ let
   serializeProfile =
     prof:
     dropNulls {
-      inherit (prof) env gamemode mangohud;
+      inherit (prof)
+        env
+        gamemode
+        mangohud
+        deps
+        ;
       unset_env = prof.unsetEnv;
       systemd_scope = prof.systemdScope;
       mangohud_config = prof.mangohudConfig;
@@ -229,6 +294,11 @@ in
               default = [ ];
               description = "Named profiles enabled for this game.";
             };
+            companions = mkOption {
+              type = types.attrsOf companionSubmodule;
+              default = { };
+              description = "Companion apps (trainers, mod managers, helpers) for this game.";
+            };
           };
         }
       );
@@ -283,6 +353,7 @@ in
               prefix
               profiles
               ;
+            companions = lib.mapAttrs (_: serializeCompanion) g.companions;
           })
         ) cfg.games;
       };

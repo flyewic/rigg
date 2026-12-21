@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use cargo_metadata::{DependencyKind, MetadataCommand};
 
 /// External crates `rigg-core` may use. None of them performs I/O.
-const CORE_EXTERNAL_DEPS: &[&str] = &["serde", "serde_json", "thiserror", "toml"];
+const CORE_EXTERNAL_DEPS: &[&str] = &["serde", "serde_json", "thiserror", "toml", "toml_edit"];
 
 pub(crate) fn run() -> Result<()> {
     let metadata = MetadataCommand::new().no_deps().exec()?;

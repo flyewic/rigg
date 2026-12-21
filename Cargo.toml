@@ -26,6 +26,7 @@ serde_json = "1.0"
 tempfile = "3"
 thiserror = "2.0"
 toml = "1.0"
+toml_edit = "0.25"
 
 # Suppress with `#[expect(lint, reason = "...")]` on the smallest item;
 # warnings fail `cargo run -p xtask -- check` (clippy runs with -D warnings).

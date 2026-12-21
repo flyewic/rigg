@@ -30,6 +30,9 @@ let
     gamescope = gamescopePath;
     mangohud = if cfg.mangohudPackage != null then "${cfg.mangohudPackage}/bin/mangohud" else null;
     umu_run = if cfg.umuPackage != null then "${cfg.umuPackage}/bin/umu-run" else null;
+    winetricks =
+      if cfg.winetricksPackage != null then "${cfg.winetricksPackage}/bin/winetricks" else null;
+    fzf = if cfg.fzfPackage != null then "${cfg.fzfPackage}/bin/fzf" else null;
   };
 
   nonEmptyTools = lib.filterAttrs (_: v: v != null && v != "") tools;
@@ -67,6 +70,18 @@ in
       type = types.nullOr types.package;
       default = null;
       description = "Optional umu-launcher package whose `umu-run` binary path is baked into /etc/rigg/config.json.";
+    };
+
+    winetricksPackage = mkOption {
+      type = types.nullOr types.package;
+      default = null;
+      description = "Optional winetricks package whose binary path is baked into /etc/rigg/config.json.";
+    };
+
+    fzfPackage = mkOption {
+      type = types.nullOr types.package;
+      default = pkgs.fzf;
+      description = "fzf package used by interactive pickers like `rigg deps`.";
     };
   };
 

@@ -115,6 +115,42 @@ fn push_game_fields(lines: &mut Vec<String>, game: &GameConfig, indent: usize) {
             format_str_list(&game.profiles)
         ));
     }
+    if !game.companions.is_empty() {
+        lines.push(format!("{pad}companions = {{"));
+        let entry_pad = " ".repeat(indent + 2);
+        let field_pad = " ".repeat(indent + 4);
+        for (name, companion) in &game.companions {
+            let key = nix_attr_key(name);
+            lines.push(format!("{entry_pad}{key} = {{"));
+            lines.push(format!("{field_pad}exe = {};", nix_string(&companion.exe)));
+            if !companion.args.is_empty() {
+                lines.push(format!(
+                    "{field_pad}args = {};",
+                    format_str_list(&companion.args)
+                ));
+            }
+            if let Some(dir) = &companion.working_dir {
+                lines.push(format!("{field_pad}workingDir = {};", nix_string(dir)));
+            }
+            if !companion.auto_start {
+                lines.push(format!("{field_pad}autoStart = false;"));
+            }
+            if let Some(in_prefix) = companion.in_prefix {
+                lines.push(format!("{field_pad}inPrefix = {in_prefix};"));
+            }
+            if companion.delay_ms > 0 {
+                lines.push(format!("{field_pad}delayMs = {};", companion.delay_ms));
+            }
+            if !companion.kill_on_exit {
+                lines.push(format!("{field_pad}killOnExit = false;"));
+            }
+            if !companion.env.is_empty() {
+                push_env_map(lines, &companion.env, indent + 4);
+            }
+            lines.push(format!("{entry_pad}}};"));
+        }
+        lines.push(format!("{pad}}};"));
+    }
     push_profile_fields(lines, &game.overrides, indent);
 }
 
@@ -143,6 +179,9 @@ fn push_profile_fields(lines: &mut Vec<String>, profile: &Profile, indent: usize
             "{pad}unsetEnv = {};",
             format_str_list(&profile.unset_env)
         ));
+    }
+    if !profile.deps.is_empty() {
+        lines.push(format!("{pad}deps = {};", format_str_list(&profile.deps)));
     }
     if !profile.pre_hooks.is_empty() {
         lines.push(format!(

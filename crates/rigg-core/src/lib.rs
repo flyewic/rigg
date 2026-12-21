@@ -6,16 +6,22 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod deps;
 pub mod export;
 pub mod plan;
 pub mod validate;
 
 pub use config::{
-    Config, ConfigError, DisplayConfig, GameConfig, GamescopeConfig, Profile, RunnerConfig,
-    ToolsConfig,
+    CompanionConfig, Config, ConfigError, DisplayConfig, GameConfig, GamescopeConfig, Profile,
+    RunnerConfig, ToolsConfig,
+};
+pub use deps::{
+    CURATED_DEPS, DepEntry, TomlEditError, add_game_deps_toml, format_fzf_line, parse_fzf_verb,
+    remove_game_deps_toml,
 };
 pub use export::{export_config_nix, export_game_nix};
 pub use plan::{
-    LaunchPlan, PlanError, PlanRequest, ProvenanceEntry, SettingSource, build_launch_plan,
+    ExecMode, LaunchPlan, PlanError, PlanRequest, PlannedCompanion, ProvenanceEntry, SettingSource,
+    build_exec_plan, build_launch_plan,
 };
 pub use validate::{ValidationError, validate_config};
