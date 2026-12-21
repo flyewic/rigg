@@ -19,6 +19,7 @@ Layers merge in ascending precedence:
 - `rigg %command%`: Wrap Steam/Heroic/Lutris launches; auto-matches games by `SteamAppId` / `STEAM_COMPAT_APP_ID` or `match_exe` (stripping Steam `reaper`).
 - `rigg [+profile] [-profile] [--game <name>] [--env K=V] -- <cmd> [args...]`: Wrap any command with explicit profile toggles.
 - `rigg <game>`: Direct launch via `umu-run` (or natively when `runner = \"native\"`).
+- `rigg [options] /path/to/app.exe [args...]`: One-off Windows `.exe`/`.bat`/`.msi` launch via `umu-run` using `default_runner` and a shared default prefix (`$XDG_DATA_HOME/rigg/prefixes/default`; override with `--env WINEPREFIX=...`).
 - `rigg explain [--steam-compat] [options] [-- <cmd>]`: Print resolved argv, working_dir, env, deps, companions, hooks, and provenance for every setting.
 - `rigg steam-compat <verb> [args...]`: Entry point used by Steam via `rigg-compat` (`compatibilitytools.d`). Selects Proton runner, wraps in `SteamLinuxRuntime_sniper`, initializes `pfx/` and auto-syncs missing `deps` (cached in `.rigg-deps`), and runs in-prefix companions via `proton runinprefix`. Games with `runner = \"native\"` (e.g. CS2) bypass Proton cleanly.
 - `rigg shell <game> [options] [-- <cmd...>]`: Open `$SHELL` (or run a command) inside the game's resolved env, `WINEPREFIX`, `PROTONPATH`, and `working_dir`.

@@ -89,6 +89,7 @@ Then in Steam:
 rigg %command%                         # Wrap Steam/Heroic/Lutris command
 rigg +hdr -mangohud -- %command%       # Toggle profiles for one launch
 rigg cyberpunk                         # Direct launch via umu-run (or native)
+rigg /path/to/setup.exe                # One-off .exe via umu-run in default prefix
 rigg explain +hdr -- /path/to/game     # Inspect resolved argv, env, provenance
 rigg explain --steam-compat --game cs2 # Preview Steam compat launch plan
 rigg shell cyberpunk                   # Open $SHELL with game env & WINEPREFIX

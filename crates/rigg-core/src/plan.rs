@@ -213,24 +213,17 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
         );
     }
 
-    let working_dir = if let Some(game_name) = &matched_game
-        && let Some(game) = config.games.get(game_name)
-    {
-        let (dir, next_cmd) = apply_matched_game(
-            config,
-            req,
-            game_name,
-            game,
-            &mut effective,
-            command_line,
-            is_direct_mode,
-            &mut provenance,
-        )?;
-        command_line = next_cmd;
-        dir
-    } else {
-        None
-    };
+    let (working_dir, next_cmd) = apply_game_or_adhoc(
+        config,
+        req,
+        matched_game.as_deref(),
+        &target_program,
+        &mut effective,
+        command_line,
+        is_direct_mode,
+        &mut provenance,
+    )?;
+    command_line = next_cmd;
 
     for (key, value) in &req.extra_env {
         set_env_with_provenance(
@@ -754,6 +747,51 @@ fn apply_prefix_env(
     clippy::fn_params_excessive_bools,
     reason = "single mode flag distinguishes direct vs wrapped invocation"
 )]
+fn apply_game_or_adhoc(
+    config: &Config,
+    req: &PlanRequest,
+    matched_game: Option<&str>,
+    target_program: &str,
+    effective: &mut Profile,
+    command_line: Vec<String>,
+    is_direct_mode: bool,
+    provenance: &mut BTreeMap<String, ProvenanceEntry>,
+) -> Result<(Option<String>, Vec<String>), PlanError> {
+    if let Some(game_name) = matched_game
+        && let Some(game) = config.games.get(game_name)
+    {
+        return apply_matched_game(
+            config,
+            req,
+            game_name,
+            game,
+            effective,
+            command_line,
+            is_direct_mode,
+            provenance,
+        );
+    }
+    if req.launch_mode != LaunchMode::SteamCompat && is_windows_executable(target_program) {
+        return apply_adhoc_windows_exe(
+            config,
+            req,
+            target_program,
+            effective,
+            command_line,
+            provenance,
+        );
+    }
+    Ok((None, command_line))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure helper keeping build_launch_plan readable"
+)]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "single mode flag distinguishes direct vs wrapped invocation"
+)]
 fn apply_matched_game(
     config: &Config,
     req: &PlanRequest,
@@ -790,6 +828,71 @@ fn apply_matched_game(
         )?;
     }
     Ok((working_dir, command_line))
+}
+
+fn apply_adhoc_windows_exe(
+    config: &Config,
+    req: &PlanRequest,
+    target_program: &str,
+    effective: &mut Profile,
+    command_line: Vec<String>,
+    provenance: &mut BTreeMap<String, ProvenanceEntry>,
+) -> Result<(Option<String>, Vec<String>), PlanError> {
+    if config.default_runner.as_deref() == Some("native")
+        && !effective.env.contains_key("PROTONPATH")
+        && !req.extra_env.contains_key("PROTONPATH")
+    {
+        return Ok((parent_dir(target_program), command_line));
+    }
+
+    if !effective.env.contains_key("PROTONPATH") && !req.extra_env.contains_key("PROTONPATH") {
+        let runner_spec = config
+            .default_runner
+            .as_deref()
+            .filter(|r| *r != "native")
+            .or_else(|| {
+                if config.runners.len() == 1 {
+                    config.runners.keys().next().map(String::as_str)
+                } else {
+                    None
+                }
+            });
+        if let Some(spec) = runner_spec {
+            let (path, source) = resolve_runner_path(config, "default", spec)?;
+            set_env_with_provenance(effective, "PROTONPATH", &path, source, provenance);
+        }
+    }
+
+    if !effective.env.contains_key("WINEPREFIX")
+        && !req.extra_env.contains_key("WINEPREFIX")
+        && let Some(base_dir) = &req.default_prefix_dir
+    {
+        let trimmed = base_dir.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            let default_prefix = format!("{trimmed}/default");
+            set_env_with_provenance(
+                effective,
+                "WINEPREFIX",
+                &default_prefix,
+                SettingSource::Derived("default_prefix".to_owned()),
+                provenance,
+            );
+        }
+    }
+
+    if !effective.env.contains_key("GAMEID") && !req.extra_env.contains_key("GAMEID") {
+        set_env_with_provenance(
+            effective,
+            "GAMEID",
+            "umu-default",
+            SettingSource::Derived("umu-run".to_owned()),
+            provenance,
+        );
+    }
+
+    let mut wrapped = vec![config.tools.umu_run_bin().to_owned()];
+    wrapped.extend(command_line);
+    Ok((parent_dir(target_program), wrapped))
 }
 
 fn resolve_save_settings(
@@ -1529,5 +1632,43 @@ mod tests {
         );
         assert!(plan.save_backup);
         assert_eq!(plan.ludusavi_name.as_deref(), Some("ELDEN RING"));
+    }
+
+    #[test]
+    fn adhoc_windows_exe_runs_via_umu_in_default_prefix() {
+        let mut config = sample_config();
+        config.tools.umu_run = Some("/nix/store/umu/bin/umu-run".into());
+        config.default_runner = Some("ge".into());
+        config.runners.insert(
+            "ge".into(),
+            RunnerConfig {
+                path: "/nix/store/proton-ge".into(),
+                description: None,
+            },
+        );
+
+        let req = PlanRequest {
+            command: vec!["/var/games/indie/setup.exe".into(), "/SILENT".into()],
+            remove_profiles: vec!["base".into()],
+            default_prefix_dir: Some("/home/user/.local/share/rigg/prefixes".into()),
+            ..PlanRequest::default()
+        };
+
+        let plan = build_launch_plan(&config, &req).unwrap();
+        assert_eq!(plan.program, "/nix/store/umu/bin/umu-run");
+        assert_eq!(plan.args, vec!["/var/games/indie/setup.exe", "/SILENT"]);
+        assert_eq!(plan.working_dir.as_deref(), Some("/var/games/indie"));
+        assert_eq!(
+            plan.env.get("PROTONPATH").map(String::as_str),
+            Some("/nix/store/proton-ge")
+        );
+        assert_eq!(
+            plan.env.get("WINEPREFIX").map(String::as_str),
+            Some("/home/user/.local/share/rigg/prefixes/default")
+        );
+        assert_eq!(
+            plan.env.get("GAMEID").map(String::as_str),
+            Some("umu-default")
+        );
     }
 }
