@@ -1,0 +1,15 @@
+name = "The Elder Scrolls V: Skyrim Special Edition"
+steam_app_id = 489830
+umu_id = "umu-489830"
+deps = ["vcrun2022", "d3dcompiler_47", "faudio"]
+
+notes = [
+  "vcrun2022 and d3dcompiler_47 are commonly required by SKSE plugins and ENB/Community Shaders.",
+  "faudio fixes missing dialogue or voice audio on some Proton builds.",
+  "Run Mod Organizer 2 inside the same prefix via `rigg exec skyrim-se mo2`.",
+]
+
+sources = [
+  "https://www.protondb.com/app/489830",
+  "https://www.pcgamingwiki.com/wiki/The_Elder_Scrolls_V:_Skyrim_Special_Edition",
+]

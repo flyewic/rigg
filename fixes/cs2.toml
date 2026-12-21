@@ -1,0 +1,17 @@
+name = "Counter-Strike 2"
+steam_app_id = 730
+runner = "native"
+
+notes = [
+  "Runs natively on Linux; do not force Proton (VAC blocks Proton).",
+  "Set Steam Launch Options to `rigg %command%` to apply gamescope, gamemode, and env vars.",
+  "On Wayland, SDL_VIDEODRIVER=wayland avoids XWayland latency; remove if your compositor has cursor capture issues.",
+]
+
+sources = [
+  "https://www.protondb.com/app/730",
+  "https://www.pcgamingwiki.com/wiki/Counter-Strike_2",
+]
+
+[env]
+SDL_VIDEODRIVER = "wayland"

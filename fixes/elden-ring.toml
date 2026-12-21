@@ -1,0 +1,18 @@
+name = "Elden Ring"
+steam_app_id = 1245620
+umu_id = "umu-1245620"
+deps = ["vcrun2022"]
+
+notes = [
+  "Enable PROTON_ENABLE_NVAPI=1 on NVIDIA GPUs for Reflex/DLSS mod support.",
+  "Easy Anti-Cheat runs under Proton; offline modding or trainers require launching with EAC disabled.",
+]
+
+sources = [
+  "https://www.protondb.com/app/1245620",
+  "https://www.pcgamingwiki.com/wiki/Elden_Ring",
+  "https://github.com/Open-Wine-Components/umu-protonfixes",
+]
+
+[env]
+PROTON_ENABLE_NVAPI = "1"

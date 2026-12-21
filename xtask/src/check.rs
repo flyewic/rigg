@@ -7,11 +7,13 @@ use std::process::Command;
 use anyhow::{Result, bail};
 
 use crate::deps;
+use crate::fixes;
 
 pub(crate) fn run() -> Result<()> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     run_cmd(&cargo, &["fmt", "--all", "--", "--check"])?;
     deps::run()?;
+    fixes::run()?;
     run_cmd(
         &cargo,
         &[

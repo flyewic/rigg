@@ -4,6 +4,7 @@
 
 mod check;
 mod deps;
+mod fixes;
 
 use std::path::PathBuf;
 
@@ -13,8 +14,9 @@ const USAGE: &str = "\
 usage: cargo run -p xtask -- <command>
 
 commands:
-  check    run fmt, crate layering, clippy (-D warnings), and workspace tests
-  deps     enforce unidirectional crate layering";
+  check    run fmt, crate layering, fixes check, clippy (-D warnings), and workspace tests
+  deps     enforce unidirectional crate layering
+  fixes    validate committed game fix recipes under fixes/*.toml";
 
 fn main() -> Result<()> {
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
@@ -29,6 +31,7 @@ fn main() -> Result<()> {
     match args.as_slice() {
         ["check"] => check::run(),
         ["deps"] => deps::run(),
+        ["fixes"] => fixes::run(),
         _ => bail!("{USAGE}"),
     }
 }

@@ -1,0 +1,17 @@
+name = "Cyberpunk 2077"
+steam_app_id = 1091500
+umu_id = "umu-1091500"
+args = ["--launcher-skip"]
+
+notes = [
+  "Passing --launcher-skip bypasses REDlauncher for faster startup and cleaner gamescope focus.",
+  "PROTON_ENABLE_NVAPI=1 enables DLSS, Frame Generation, and Reflex on NVIDIA GPUs.",
+]
+
+sources = [
+  "https://www.protondb.com/app/1091500",
+  "https://www.pcgamingwiki.com/wiki/Cyberpunk_2077",
+]
+
+[env]
+PROTON_ENABLE_NVAPI = "1"

@@ -1,19 +1,32 @@
 # AGENTS.md
 
-`rigg` is a composable, NixOS-native CLI game runner and NixOS/hjem module.
+`rigg` is a composable, NixOS-native CLI game runner, Steam Play compatibility tool, and NixOS/Hjem module.
 
 ## Layout
 
-- `crates/rigg-core`: Pure domain logic (config schema, JSON/TOML layer merging, validation, provenance tracking, deterministic wrapper pipeline planning). No I/O.
-- `crates/rigg-engine`: Config file discovery, execution, and guaranteed pre/post hook lifecycle.
-- `apps/rigg`: Thin CLI binary (hand-rolled arg parser, shell completions).
-- `nix/`: NixOS (`nixos-module.nix`) and hjem (`hjem-module.nix`) modules with build-time `rigg validate` checks.
-- `xtask`: Repo verification (`check`, `deps`).
-- `docs/ideas.md`: Roadmap and future design ideas.
+- `crates/rigg-core`: Pure domain logic (no I/O).
+  - `config.rs`: Layered JSON/TOML config schema (`Config`, `ToolsConfig`, `DisplayConfig`, `RunnerConfig`, `Profile`, `CompanionConfig`, `GameConfig`) and lossless layer merging.
+  - `validate.rs`: `Full` and `Partial` (cross-layer Hjem) config validation.
+  - `plan.rs`: Profile/game resolution, provenance tracking, fixed-order wrapper pipeline (`systemd-run` -> `gamemoderun` -> `gamescope` -> `mangohud` -> `umu-run`), and `build_exec_plan` for on-demand in-prefix/native tools.
+  - `steam_compat.rs`: Steam Play compatibility tool (`compatibilitytools.d`) planner supporting Sniper runtime, utility verbs (`runinprefix`, `getcompatpath`, `destroy`), and `runner = "native"`.
+  - `deps.rs`: Curated winetricks verb catalog and lossless `toml_edit` helpers (`TableLike`) for `overrides.toml`.
+  - `export.rs`: Pure Nix attrset exporter (`rigg export-nix`) with camelCase Nix option names and reserved-keyword quoting.
+- `crates/rigg-engine`: Filesystem and process orchestration.
+  - `config_loader.rs`: XDG + env config discovery, dangling-symlink-safe layered loading.
+  - `exec.rs`: Process execution, `SIGTERM`/`SIGINT` forwarding, `Condvar`-synchronized delayed companion spawning, process-group (`CommandExt::process_group(0)` + `rustix` `SIGTERM` -> `SIGKILL`) teardown, hooks with resolved env, `rigg ps`/`kill`, and `rigg shell`.
+  - `deps.rs`: `fzf` picker, atomic `overrides.toml` writes, and Proton-aware `winetricks` execution (`umu-run`, `ProtonSniper`, or `Plain`).
+  - `steam_compat.rs`: `SteamLinuxRuntime_sniper` discovery (including `libraryfolders.vdf` and nested pressure-vessel detection), first-launch Proton prefix initialization, and `.rigg-deps` marker caching.
+- `apps/rigg`: Thin CLI binary (hand-rolled arg parser, Bash/Zsh/Fish completions).
+- `nix/`: NixOS (`nixos-module.nix`), Hjem (`hjem-module.nix`), and shared option definitions (`options.nix`).
+- `fixes/`: Git-tracked declarative game fix recipes (`fixes/<slug>.toml`) with notes and upstream sources (ProtonDB, Lutris, PCGamingWiki, `umu-protonfixes`).
+- `xtask`: Repo verification (`check`, `deps`, `fixes`).
+- `docs/`: Architecture, configuration, Steam compat, and roadmap docs.
 
 ## Rules
 
-- Run `cargo run -p xtask -- check` before committing. It checks `cargo fmt`, crate layering, `clippy --all-targets -- -D warnings`, and all workspace tests.
+- Run `cargo run -p xtask -- check` before committing. It runs `cargo fmt --check`, crate layering (`deps`), `fixes/` validation, `clippy --workspace --all-targets -- -D warnings`, and all workspace tests.
+- Run `nix flake check` when touching `flake.nix`, `nix/*.nix`, or `Cargo.toml`/`Cargo.lock`. It verifies `validate-sample`, `nixos-module`, `hjem-module`, `cargo-clippy`, `cargo-test`, and `nixfmt`.
 - Keep `rigg-core` free of I/O dependencies (enforced by `xtask/src/deps.rs`).
-- Every crate must keep `[lints] workspace = true`.
-- Suppress lints locally with `#[expect(lint, reason = "...")]`, not `#[allow]`.
+- Every workspace crate must keep `[lints] workspace = true`.
+- Workspace lints forbid `unsafe_code` and deny `unwrap_used`, `expect_used`, `panic`, `dbg_macro`, `print_stdout`, `print_stderr`, `clone_on_ref_ptr`, `todo`, `unimplemented`. Suppress locally with `#[expect(lint, reason = "...")]`, never `#[allow]`.
+- Keep `fixes/*.toml` strictly factual, cite upstream sources (ProtonDB, Lutris, PCGamingWiki, `umu-protonfixes`), and validate with `cargo run -p xtask -- fixes`.

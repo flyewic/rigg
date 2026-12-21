@@ -1,0 +1,17 @@
+name = "Baldur's Gate 3"
+steam_app_id = 1086940
+umu_id = "umu-1086940"
+args = ["--skip-launcher"]
+
+notes = [
+  "Passing --skip-launcher skips Larian Launcher directly into the game.",
+  "PROTON_ENABLE_NVAPI=1 enables DLSS on NVIDIA GPUs.",
+]
+
+sources = [
+  "https://www.protondb.com/app/1086940",
+  "https://www.pcgamingwiki.com/wiki/Baldur%27s_Gate_3",
+]
+
+[env]
+PROTON_ENABLE_NVAPI = "1"
