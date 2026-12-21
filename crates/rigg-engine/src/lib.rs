@@ -5,6 +5,7 @@
 pub mod config_loader;
 pub mod deps;
 pub mod exec;
+pub mod fixes;
 pub mod steam_compat;
 
 use std::path::PathBuf;
@@ -17,6 +18,7 @@ pub use deps::{
     pick_deps_with_fzf, pick_game_with_fzf, write_atomic,
 };
 pub use exec::{ExecutionOutcome, execute_plan, list_active_scopes, spawn_shell, stop_scope};
+pub use fixes::{apply_fix_to_overrides, fetch_lutris_installers, search_lutris_games};
 pub use steam_compat::{discover_sniper_run, sync_missing_prefix_deps};
 
 /// Errors produced by `rigg-engine`.

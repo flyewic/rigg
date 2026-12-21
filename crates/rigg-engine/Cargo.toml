@@ -13,8 +13,10 @@ workspace = true
 dirs.workspace = true
 rigg-core.workspace = true
 rustix.workspace = true
+rustls.workspace = true
 signal-hook.workspace = true
 thiserror.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

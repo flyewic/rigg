@@ -12,18 +12,19 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use rigg_core::{
-    CURATED_DEPS, ExecMode, LaunchMode, LaunchPlan, PlanRequest, SteamCompatRequest,
-    ValidationMode, build_exec_plan, build_launch_plan, build_steam_compat_plan, export_config_nix,
-    export_game_nix, validate_config_with_mode,
+    CURATED_DEPS, ExecMode, FixRecipe, LaunchMode, LaunchPlan, PlanRequest, SteamCompatRequest,
+    ValidationMode, build_exec_plan, build_launch_plan, build_steam_compat_plan, builtin_fixes,
+    export_config_nix, export_game_nix, find_builtin_fix, validate_config_with_mode,
 };
 use rigg_engine::{
-    ConfigPaths, DepsMutation, EngineError, WinetricksRuntime, default_prefix_dir,
-    discover_sniper_run, execute_plan, install_winetricks_deps, list_active_scopes, load_config,
-    load_file, mutate_overrides_deps, pick_deps_with_fzf, pick_game_with_fzf, spawn_shell,
-    stop_scope, sync_missing_prefix_deps,
+    ConfigPaths, DepsMutation, EngineError, WinetricksRuntime, apply_fix_to_overrides,
+    default_prefix_dir, discover_sniper_run, execute_plan, fetch_lutris_installers,
+    install_winetricks_deps, list_active_scopes, load_config, load_file, mutate_overrides_deps,
+    pick_deps_with_fzf, pick_game_with_fzf, search_lutris_games, spawn_shell, stop_scope,
+    sync_missing_prefix_deps,
 };
 
-use crate::cli::{Command, DepsCommand, LaunchArgs, USAGE, parse_args};
+use crate::cli::{Command, DepsCommand, FixesCommand, LaunchArgs, USAGE, parse_args};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -63,6 +64,7 @@ fn main() -> ExitCode {
             launch,
         } => run_exec(&game, &target, &extra_args, mode, launch),
         Command::Deps(deps_cmd) => run_deps(deps_cmd),
+        Command::Fixes(fixes_cmd) => run_fixes(fixes_cmd),
         Command::ExportNix { game, file } => run_export_nix(game.as_deref(), file.as_deref()),
         Command::Explain {
             launch,
@@ -551,6 +553,165 @@ fn run_deps_pick(game: Option<&str>, install: bool) -> ExitCode {
     }
 
     run_deps_add(&selected_game, &picked, install)
+}
+
+fn run_fixes(cmd: FixesCommand) -> ExitCode {
+    match cmd {
+        FixesCommand::List => {
+            let fixes = builtin_fixes();
+            if fixes.is_empty() {
+                println!("No built-in game fixes.");
+                return ExitCode::SUCCESS;
+            }
+            for item in fixes {
+                let app_id = item
+                    .recipe
+                    .steam_app_id
+                    .map_or_else(|| "-".to_owned(), |id| id.to_string());
+                let runner = item.recipe.runner.as_deref().unwrap_or("proton");
+                println!(
+                    "{:<18} steam:{:<9} [{:<6}]  {}",
+                    item.slug, app_id, runner, item.recipe.name
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        FixesCommand::Show { query } => {
+            let Some(item) = find_builtin_fix(&query) else {
+                eprintln!(
+                    "rigg: no built-in fix matching `{query}` (try `rigg fixes list` or `rigg fixes lookup {query}`)"
+                );
+                return ExitCode::FAILURE;
+            };
+            println!("slug: {}", item.slug);
+            print_fix_recipe(&item.recipe);
+            ExitCode::SUCCESS
+        }
+        FixesCommand::Apply { query, as_game } => {
+            let Some(item) = find_builtin_fix(&query) else {
+                eprintln!("rigg: no built-in fix matching `{query}`");
+                return ExitCode::FAILURE;
+            };
+            let target_game = as_game.unwrap_or(item.slug);
+            apply_recipe_to_local_overrides(&target_game, &item.recipe)
+        }
+        FixesCommand::Lookup { query, apply_as } => run_fixes_lookup(&query, apply_as.as_deref()),
+    }
+}
+
+fn run_fixes_lookup(query: &str, apply_as: Option<&str>) -> ExitCode {
+    let hits = match search_lutris_games(query) {
+        Ok(hits) => hits,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let Some(best) = hits.first() else {
+        println!("No Lutris games found for `{query}`.");
+        return ExitCode::SUCCESS;
+    };
+
+    println!(
+        "Lutris match: {} (slug: {}){}",
+        best.name,
+        best.slug,
+        best.steam_app_id
+            .map_or_else(String::new, |id| format!(" [steam:{id}]"))
+    );
+
+    let recipes = match fetch_lutris_installers(&best.slug) {
+        Ok(recipes) => recipes,
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if recipes.is_empty() {
+        println!("No Lutris installers found for `{}`.", best.slug);
+        return ExitCode::SUCCESS;
+    }
+
+    let chosen = recipes
+        .iter()
+        .find(|r| !r.deps.is_empty() || !r.env.is_empty() || !r.args.is_empty())
+        .or_else(|| recipes.first());
+
+    let Some(recipe) = chosen else {
+        return ExitCode::SUCCESS;
+    };
+
+    print_fix_recipe(recipe);
+
+    if let Some(target_game) = apply_as {
+        return apply_recipe_to_local_overrides(target_game, recipe);
+    }
+
+    println!(
+        "\nRun `rigg fixes lookup \"{query}\" --apply {}` to save to overrides.toml.",
+        best.slug
+    );
+    ExitCode::SUCCESS
+}
+
+fn apply_recipe_to_local_overrides(game: &str, recipe: &FixRecipe) -> ExitCode {
+    let paths = ConfigPaths::discover();
+    let Some(overrides_path) = &paths.user_overrides else {
+        eprintln!("rigg: could not determine overrides.toml path");
+        return ExitCode::FAILURE;
+    };
+
+    if let Err(err) = apply_fix_to_overrides(overrides_path, game, recipe) {
+        eprintln!("rigg: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "applied fix `{}` as `games.{game}` in {}",
+        recipe.name,
+        overrides_path.display()
+    );
+    println!("Run `rigg export-nix {game}` to copy to Nix.");
+    ExitCode::SUCCESS
+}
+
+fn print_fix_recipe(recipe: &FixRecipe) {
+    println!("name: {}", recipe.name);
+    if let Some(id) = recipe.steam_app_id {
+        println!("steam_app_id: {id}");
+    }
+    if let Some(umu_id) = &recipe.umu_id {
+        println!("umu_id: {umu_id}");
+    }
+    if let Some(runner) = &recipe.runner {
+        println!("runner: {runner}");
+    }
+    if !recipe.args.is_empty() {
+        println!("args: {}", recipe.args.join(" "));
+    }
+    if !recipe.deps.is_empty() {
+        println!("deps: {}", recipe.deps.join(", "));
+    }
+    if !recipe.env.is_empty() {
+        println!("env:");
+        for (k, v) in &recipe.env {
+            println!("  {k}={v}");
+        }
+    }
+    if !recipe.notes.is_empty() {
+        println!("notes:");
+        for note in &recipe.notes {
+            println!("  - {note}");
+        }
+    }
+    if !recipe.sources.is_empty() {
+        println!("sources:");
+        for src in &recipe.sources {
+            println!("  - {src}");
+        }
+    }
 }
 
 fn run_export_nix(game: Option<&str>, file: Option<&Path>) -> ExitCode {

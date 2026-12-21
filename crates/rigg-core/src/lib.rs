@@ -8,6 +8,7 @@
 pub mod config;
 pub mod deps;
 pub mod export;
+pub mod fixes;
 pub mod plan;
 pub mod steam_compat;
 pub mod validate;
@@ -21,6 +22,10 @@ pub use deps::{
     remove_game_deps_toml,
 };
 pub use export::{export_config_nix, export_game_nix};
+pub use fixes::{
+    BuiltinFix, FixRecipe, LutrisGameHit, apply_fix_toml, builtin_fixes, find_builtin_fix,
+    parse_lutris_installers_json, parse_lutris_search_json,
+};
 pub use plan::{
     ExecMode, LaunchMode, LaunchPlan, PlanError, PlanRequest, PlannedCompanion, ProvenanceEntry,
     SettingSource, build_exec_plan, build_launch_plan,

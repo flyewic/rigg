@@ -47,7 +47,13 @@
         let
           craneLib = (crane.mkLib pkgs).overrideToolchain mkBuildRustToolchain;
           devCraneLib = (crane.mkLib pkgs).overrideToolchain mkDevRustToolchain;
-          src = craneLib.cleanCargoSource ./.;
+          src = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter =
+              path: type:
+              (pkgs.lib.hasSuffix ".toml" path && pkgs.lib.hasInfix "/fixes/" path)
+              || (craneLib.filterCargoSources path type);
+          };
           commonArgs = {
             inherit src;
             pname = "rigg";

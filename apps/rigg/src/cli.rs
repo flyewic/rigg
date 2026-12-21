@@ -45,6 +45,25 @@ pub(crate) enum DepsCommand {
     Catalog,
 }
 
+/// Subcommands under `rigg fixes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FixesCommand {
+    /// List built-in committed game fix recipes.
+    List,
+    /// Show details of a built-in fix by slug or Steam AppID.
+    Show { query: String },
+    /// Apply a built-in fix into `~/.config/rigg/overrides.toml`.
+    Apply {
+        query: String,
+        as_game: Option<String>,
+    },
+    /// Query Lutris's public API on demand for a game's launch fixes.
+    Lookup {
+        query: String,
+        apply_as: Option<String>,
+    },
+}
+
 /// Parsed top-level command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -69,6 +88,7 @@ pub(crate) enum Command {
         launch: LaunchArgs,
     },
     Deps(DepsCommand),
+    Fixes(FixesCommand),
     ExportNix {
         game: Option<String>,
         file: Option<PathBuf>,
@@ -108,6 +128,10 @@ USAGE:
   rigg deps list <GAME>
   rigg deps sync <GAME>
   rigg deps catalog
+  rigg fixes list
+  rigg fixes show <SLUG|APPID>
+  rigg fixes apply <SLUG|APPID> [--as <GAME>]
+  rigg fixes lookup <QUERY> [--apply <GAME>]
   rigg export-nix [GAME] [--file <PATH>]
   rigg validate [--partial] [PATH]
   rigg profiles
@@ -146,6 +170,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
         "shell" => parse_shell(args.get(1..).unwrap_or(&[])),
         "exec" => parse_exec(args.get(1..).unwrap_or(&[])),
         "deps" => parse_deps(args.get(1..).unwrap_or(&[])),
+        "fixes" => parse_fixes(args.get(1..).unwrap_or(&[])),
         "export-nix" => parse_export_nix(args.get(1..).unwrap_or(&[])),
         "validate" => parse_validate(args.get(1..).unwrap_or(&[])),
         "profiles" => parse_no_args("profiles", args.get(1..).unwrap_or(&[]), Command::Profiles),
@@ -242,6 +267,108 @@ fn parse_steam_compat(args: &[String]) -> Result<Command, String> {
         verb: verb.clone(),
         command: command.to_vec(),
     })
+}
+
+fn parse_fixes(args: &[String]) -> Result<Command, String> {
+    let Some(first) = args.first().map(String::as_str) else {
+        return Ok(Command::Fixes(FixesCommand::List));
+    };
+    if is_help_flag(first) {
+        return Ok(Command::Help);
+    }
+    let rest = args.get(1..).unwrap_or(&[]);
+    match first {
+        "list" => parse_no_args("fixes list", rest, Command::Fixes(FixesCommand::List)),
+        "show" => match rest {
+            [flag] if is_help_flag(flag) => Ok(Command::Help),
+            [query] if !query.starts_with('-') => Ok(Command::Fixes(FixesCommand::Show {
+                query: query.clone(),
+            })),
+            _ => Err("usage: rigg fixes show <SLUG|APPID>".to_owned()),
+        },
+        "apply" => parse_fixes_apply(rest),
+        "lookup" => parse_fixes_lookup(rest),
+        other => Err(format!(
+            "unknown `rigg fixes` subcommand `{other}` (expected list, show, apply, or lookup)"
+        )),
+    }
+}
+
+fn parse_fixes_apply(args: &[String]) -> Result<Command, String> {
+    let mut query = None;
+    let mut as_game = None;
+    let mut idx = 0;
+    while let Some(arg) = args.get(idx) {
+        if is_help_flag(arg) {
+            return Ok(Command::Help);
+        }
+        if arg == "--as" {
+            let Some(name) = args.get(idx + 1) else {
+                return Err("--as requires a game name".to_owned());
+            };
+            if name.is_empty() {
+                return Err("--as requires a non-empty game name".to_owned());
+            }
+            as_game = Some(name.clone());
+            idx += 2;
+        } else if let Some(name) = arg.strip_prefix("--as=") {
+            if name.is_empty() {
+                return Err("--as requires a non-empty game name".to_owned());
+            }
+            as_game = Some(name.to_owned());
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `rigg fixes apply`"));
+        } else if query.is_none() {
+            query = Some(arg.clone());
+            idx += 1;
+        } else {
+            return Err("usage: rigg fixes apply <SLUG|APPID> [--as <GAME>]".to_owned());
+        }
+    }
+    let Some(query) = query else {
+        return Err("usage: rigg fixes apply <SLUG|APPID> [--as <GAME>]".to_owned());
+    };
+    Ok(Command::Fixes(FixesCommand::Apply { query, as_game }))
+}
+
+fn parse_fixes_lookup(args: &[String]) -> Result<Command, String> {
+    let mut query_parts = Vec::new();
+    let mut apply_as = None;
+    let mut idx = 0;
+    while let Some(arg) = args.get(idx) {
+        if is_help_flag(arg) {
+            return Ok(Command::Help);
+        }
+        if arg == "--apply" {
+            let Some(name) = args.get(idx + 1) else {
+                return Err("--apply requires a game name".to_owned());
+            };
+            if name.is_empty() {
+                return Err("--apply requires a non-empty game name".to_owned());
+            }
+            apply_as = Some(name.clone());
+            idx += 2;
+        } else if let Some(name) = arg.strip_prefix("--apply=") {
+            if name.is_empty() {
+                return Err("--apply requires a non-empty game name".to_owned());
+            }
+            apply_as = Some(name.to_owned());
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `rigg fixes lookup`"));
+        } else {
+            query_parts.push(arg.clone());
+            idx += 1;
+        }
+    }
+    if query_parts.is_empty() {
+        return Err("usage: rigg fixes lookup <QUERY> [--apply <GAME>]".to_owned());
+    }
+    Ok(Command::Fixes(FixesCommand::Lookup {
+        query: query_parts.join(" "),
+        apply_as,
+    }))
 }
 
 fn parse_deps(args: &[String]) -> Result<Command, String> {

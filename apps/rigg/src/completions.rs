@@ -5,9 +5,11 @@ use crate::cli::Shell;
 const BASH: &str = r#"_rigg_completions() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "run explain steam-compat shell exec deps export-nix validate profiles runners games ps kill completions help version --help --version" -- "$cur") )
+        COMPREPLY=( $(compgen -W "run explain steam-compat shell exec deps fixes export-nix validate profiles runners games ps kill completions help version --help --version" -- "$cur") )
     elif [[ "${COMP_WORDS[1]}" == "deps" && ${COMP_CWORD} -eq 2 ]]; then
         COMPREPLY=( $(compgen -W "add remove list sync catalog pick --install -i" -- "$cur") )
+    elif [[ "${COMP_WORDS[1]}" == "fixes" && ${COMP_CWORD} -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "list show apply lookup" -- "$cur") )
     elif [[ "${COMP_WORDS[1]}" == "completions" && ${COMP_CWORD} -eq 2 ]]; then
         COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
     elif [[ "${COMP_WORDS[1]}" == "explain" && "$cur" == -* ]]; then
@@ -49,6 +51,7 @@ _rigg() {
                 'shell:Open a shell with a game environment and WINEPREFIX'
                 'exec:Run a companion or executable inside a game prefix'
                 'deps:Manage winetricks deps interactively (fzf) or directly'
+                'fixes:Browse, apply, or look up game fix recipes (built-in & Lutris)'
                 'export-nix:Export local overrides.toml as a Nix snippet'
                 'validate:Validate merged config or a specific JSON/TOML file'
                 'profiles:List configured profiles and host defaults'
@@ -75,6 +78,16 @@ _rigg() {
                         'pick:Open fzf picker for a game'
                     )
                     _arguments '1:deps command:((${deps_cmds}))' '(-i --install)'{-i,--install}'[Install immediately]'
+                    ;;
+                fixes)
+                    local -a fixes_cmds
+                    fixes_cmds=(
+                        'list:List built-in game fix recipes'
+                        'show:Show details of a built-in fix'
+                        'apply:Apply a built-in fix to overrides.toml'
+                        'lookup:Look up fixes from Lutris API on demand'
+                    )
+                    _arguments '1:fixes command:((${fixes_cmds}))' '--as=[Game name in overrides.toml]:game:' '--apply=[Apply Lutris fix as game]:game:'
                     ;;
                 completions)
                     _values 'shell' bash zsh fish
@@ -105,6 +118,10 @@ complete -c rigg -n "__fish_use_subcommand" -f -a "steam-compat" -d "Steam Play 
 complete -c rigg -n "__fish_use_subcommand" -f -a "shell" -d "Open a shell with a game environment and WINEPREFIX"
 complete -c rigg -n "__fish_use_subcommand" -f -a "exec" -d "Run a companion or executable inside a game prefix"
 complete -c rigg -n "__fish_use_subcommand" -f -a "deps" -d "Manage winetricks deps via fzf or CLI"
+complete -c rigg -n "__fish_use_subcommand" -f -a "fixes" -d "Browse, apply, or look up game fixes (built-in & Lutris)"
+complete -c rigg -n "__fish_seen_subcommand_from fixes; and not __fish_seen_subcommand_from list show apply lookup" -f -a "list show apply lookup"
+complete -c rigg -n "__fish_seen_subcommand_from fixes" -l as -r -d "Target game name in overrides.toml"
+complete -c rigg -n "__fish_seen_subcommand_from fixes" -l apply -r -d "Apply Lutris fix as game name"
 complete -c rigg -n "__fish_use_subcommand" -f -a "export-nix" -d "Export local overrides.toml as a Nix snippet"
 complete -c rigg -n "__fish_use_subcommand" -f -a "validate" -d "Validate merged config or a specific file"
 complete -c rigg -n "__fish_use_subcommand" -f -a "profiles" -d "List configured profiles and host defaults"

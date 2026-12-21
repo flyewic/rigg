@@ -207,6 +207,27 @@ let
       post_hooks = prof.postHooks;
     };
 
+  builtinFixFiles = builtins.readDir ../fixes;
+  builtinFixTomls = lib.filterAttrs (
+    name: type: type == "regular" && lib.hasSuffix ".toml" name
+  ) builtinFixFiles;
+  builtinGames = lib.mapAttrs' (
+    filename: _:
+    let
+      slug = lib.removeSuffix ".toml" filename;
+      raw = builtins.fromTOML (builtins.readFile (../fixes + "/${filename}"));
+      gameEntry = dropNulls {
+        steam_app_id = raw.steam_app_id or null;
+        umu_id = raw.umu_id or null;
+        runner = raw.runner or null;
+        args = raw.args or null;
+        deps = raw.deps or null;
+        env = raw.env or null;
+      };
+    in
+    lib.nameValuePair slug gameEntry
+  ) builtinFixTomls;
+
   runnerPath =
     runner:
     if runner.path != null then
@@ -254,6 +275,12 @@ in
       type = types.nullOr types.str;
       default = null;
       description = "Default runner name from `runners` (or absolute path, or `\"native\"`) used by `rigg steam-compat`.";
+    };
+
+    enableBuiltInFixes = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Include rigg's committed `fixes/*.toml` game recipes as lowest-precedence defaults (user `games` entries always override them).";
     };
 
     runners = mkOption {
@@ -363,24 +390,28 @@ in
           }
         ) cfg.runners;
         profiles = lib.mapAttrs (_: serializeProfile) cfg.profiles;
-        games = lib.mapAttrs (
-          _: g:
-          (serializeProfile g)
-          // (dropNulls {
-            steam_app_id = g.steamAppId;
-            match_exe = g.matchExe;
-            working_dir = g.workingDir;
-            umu_id = g.umuId;
-            inherit (g)
-              exe
-              args
-              runner
-              prefix
-              profiles
-              ;
-            companions = lib.mapAttrs (_: serializeCompanion) g.companions;
-          })
-        ) cfg.games;
+        games =
+          let
+            userGames = lib.mapAttrs (
+              _: g:
+              (serializeProfile g)
+              // (dropNulls {
+                steam_app_id = g.steamAppId;
+                match_exe = g.matchExe;
+                working_dir = g.workingDir;
+                umu_id = g.umuId;
+                inherit (g)
+                  exe
+                  args
+                  runner
+                  prefix
+                  profiles
+                  ;
+                companions = lib.mapAttrs (_: serializeCompanion) g.companions;
+              })
+            ) cfg.games;
+          in
+          if cfg.enableBuiltInFixes then lib.recursiveUpdate builtinGames userGames else userGames;
       };
       jsonFile = pkgs.writeText "${name}.json" (builtins.toJSON raw);
       validateArgs = lib.optionalString partial "--partial ";
