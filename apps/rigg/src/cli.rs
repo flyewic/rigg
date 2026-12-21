@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use rigg_core::ExecMode;
+use rigg_core::{ExecMode, ValidationMode};
 
 /// Supported shells for `rigg completions <shell>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +21,7 @@ pub(crate) struct LaunchArgs {
     pub(crate) remove_profiles: Vec<String>,
     pub(crate) extra_env: BTreeMap<String, String>,
     pub(crate) command: Vec<String>,
+    pub(crate) saw_separator: bool,
 }
 
 /// Subcommands under `rigg deps`.
@@ -74,6 +75,7 @@ pub(crate) enum Command {
     },
     Validate {
         path: Option<PathBuf>,
+        mode: ValidationMode,
     },
     Profiles,
     Runners,
@@ -98,15 +100,16 @@ USAGE:
   rigg explain [--steam-compat] [OPTIONS] [-- <COMMAND> [ARGS...]]
   rigg steam-compat <VERB> [ARGS...]
   rigg shell <GAME> [OPTIONS] [-- <COMMAND> [ARGS...]]
-  rigg exec <GAME> [--in-prefix|--native] [OPTIONS] <COMPANION|EXE> [ARGS...]
+  rigg exec <GAME> [--in-prefix|--native] [OPTIONS] [--] <COMPANION|EXE> [ARGS...]
   rigg deps [GAME] [--install]
+  rigg deps pick [GAME] [--install]
   rigg deps add <GAME> <VERB...> [--install]
   rigg deps remove <GAME> <VERB...>
   rigg deps list <GAME>
   rigg deps sync <GAME>
   rigg deps catalog
   rigg export-nix [GAME] [--file <PATH>]
-  rigg validate [PATH]
+  rigg validate [--partial] [PATH]
   rigg profiles
   rigg runners
   rigg games
@@ -119,6 +122,9 @@ LAUNCH OPTIONS:
   -<profile>            Disable a default or game profile for this launch
   --game <name>         Force a specific game entry from config
   --env <KEY=VALUE>     Set an environment variable for this launch
+
+NOTES:
+  Use `--` before a command whose name matches a subcommand or configured game.
 
 EXAMPLES:
   Steam launch options:   rigg %command%
@@ -134,9 +140,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
     match first {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
-        "run" => Ok(Command::Run(parse_launch_args(
-            args.get(1..).unwrap_or(&[]),
-        )?)),
+        "run" => parse_run(args.get(1..).unwrap_or(&[])),
         "explain" => parse_explain(args.get(1..).unwrap_or(&[])),
         "steam-compat" => parse_steam_compat(args.get(1..).unwrap_or(&[])),
         "shell" => parse_shell(args.get(1..).unwrap_or(&[])),
@@ -144,70 +148,93 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
         "deps" => parse_deps(args.get(1..).unwrap_or(&[])),
         "export-nix" => parse_export_nix(args.get(1..).unwrap_or(&[])),
         "validate" => parse_validate(args.get(1..).unwrap_or(&[])),
-        "profiles" => {
-            if args.len() > 1 {
-                return Err("`rigg profiles` takes no arguments".to_owned());
-            }
-            Ok(Command::Profiles)
-        }
-        "runners" => {
-            if args.len() > 1 {
-                return Err("`rigg runners` takes no arguments".to_owned());
-            }
-            Ok(Command::Runners)
-        }
-        "games" => {
-            if args.len() > 1 {
-                return Err("`rigg games` takes no arguments".to_owned());
-            }
-            Ok(Command::Games)
-        }
-        "ps" => {
-            if args.len() > 1 {
-                return Err("`rigg ps` takes no arguments".to_owned());
-            }
-            Ok(Command::Ps)
-        }
-        "kill" => {
-            let [query] = args.get(1..).unwrap_or(&[]) else {
-                return Err("usage: rigg kill <scope-or-query>".to_owned());
-            };
-            Ok(Command::Kill {
-                query: query.clone(),
-            })
-        }
+        "profiles" => parse_no_args("profiles", args.get(1..).unwrap_or(&[]), Command::Profiles),
+        "runners" => parse_no_args("runners", args.get(1..).unwrap_or(&[]), Command::Runners),
+        "games" => parse_no_args("games", args.get(1..).unwrap_or(&[]), Command::Games),
+        "ps" => parse_no_args("ps", args.get(1..).unwrap_or(&[]), Command::Ps),
+        "kill" => parse_kill(args.get(1..).unwrap_or(&[])),
         "completions" => parse_completions(args.get(1..).unwrap_or(&[])),
-        _ => Ok(Command::Run(parse_launch_args(args)?)),
+        _ => parse_run(args),
     }
 }
 
-fn parse_explain(args: &[String]) -> Result<Command, String> {
-    let mut steam_compat = false;
-    let mut rest = Vec::new();
-    let mut after_sep = false;
+fn is_help_flag(arg: &str) -> bool {
+    arg == "-h" || arg == "--help"
+}
 
-    for arg in args {
-        if after_sep {
-            rest.push(arg.clone());
-            continue;
+fn parse_no_args(name: &str, args: &[String], cmd: Command) -> Result<Command, String> {
+    match args {
+        [] => Ok(cmd),
+        [flag] if is_help_flag(flag) => Ok(Command::Help),
+        _ => Err(format!("`rigg {name}` takes no arguments")),
+    }
+}
+
+fn parse_kill(args: &[String]) -> Result<Command, String> {
+    match args {
+        [flag] if is_help_flag(flag) => Ok(Command::Help),
+        [query] if !query.starts_with('-') => Ok(Command::Kill {
+            query: query.clone(),
+        }),
+        [flag] => Err(format!("unknown flag `{flag}` for `rigg kill`")),
+        _ => Err("usage: rigg kill <scope-or-query>".to_owned()),
+    }
+}
+
+fn parse_run(args: &[String]) -> Result<Command, String> {
+    if args.first().is_some_and(|a| is_help_flag(a)) {
+        return Ok(Command::Help);
+    }
+    Ok(Command::Run(parse_launch_args(args)?))
+}
+
+fn parse_explain(args: &[String]) -> Result<Command, String> {
+    let mut parsed = LaunchArgs::default();
+    let mut steam_compat = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        if is_help_flag(arg) {
+            return Ok(Command::Help);
         }
         if arg == "--" {
-            after_sep = true;
-            rest.push(arg.clone());
-        } else if arg == "--steam-compat" {
-            steam_compat = true;
-        } else {
-            rest.push(arg.clone());
+            parsed.saw_separator = true;
+            parsed
+                .command
+                .extend(args.get(idx + 1..).unwrap_or(&[]).iter().cloned());
+            break;
         }
+        if arg == "--steam-compat" {
+            steam_compat = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(step) = consume_common_launch_flag(args, idx, &mut parsed)? {
+            idx += step;
+            continue;
+        }
+        if arg.starts_with("--") {
+            return Err(format!(
+                "unknown flag `{arg}` (use `--` before the target command)"
+            ));
+        }
+
+        parsed
+            .command
+            .extend(args.get(idx..).unwrap_or(&[]).iter().cloned());
+        break;
     }
 
     Ok(Command::Explain {
-        launch: parse_launch_args(&rest)?,
+        launch: parsed,
         steam_compat,
     })
 }
 
 fn parse_steam_compat(args: &[String]) -> Result<Command, String> {
+    if args.first().is_some_and(|a| is_help_flag(a)) {
+        return Ok(Command::Help);
+    }
     let Some((verb, command)) = args.split_first() else {
         return Err("usage: rigg steam-compat <VERB> [ARGS...]".to_owned());
     };
@@ -225,25 +252,22 @@ fn parse_deps(args: &[String]) -> Result<Command, String> {
         }));
     };
 
+    if is_help_flag(first) {
+        return Ok(Command::Help);
+    }
+
     match first {
-        "catalog" => {
-            if args.len() > 1 {
-                return Err("`rigg deps catalog` takes no arguments".to_owned());
-            }
-            Ok(Command::Deps(DepsCommand::Catalog))
-        }
-        "list" => {
-            let [game] = args.get(1..).unwrap_or(&[]) else {
-                return Err("usage: rigg deps list <GAME>".to_owned());
-            };
-            Ok(Command::Deps(DepsCommand::List { game: game.clone() }))
-        }
-        "sync" => {
-            let [game] = args.get(1..).unwrap_or(&[]) else {
-                return Err("usage: rigg deps sync <GAME>".to_owned());
-            };
-            Ok(Command::Deps(DepsCommand::Sync { game: game.clone() }))
-        }
+        "catalog" => parse_no_args(
+            "deps catalog",
+            args.get(1..).unwrap_or(&[]),
+            Command::Deps(DepsCommand::Catalog),
+        ),
+        "list" => parse_deps_single_game("list", args.get(1..).unwrap_or(&[]), |game| {
+            DepsCommand::List { game }
+        }),
+        "sync" => parse_deps_single_game("sync", args.get(1..).unwrap_or(&[]), |game| {
+            DepsCommand::Sync { game }
+        }),
         "add" => parse_deps_add(args.get(1..).unwrap_or(&[])),
         "remove" | "rm" => parse_deps_remove(args.get(1..).unwrap_or(&[])),
         "pick" => parse_deps_pick(args.get(1..).unwrap_or(&[])),
@@ -251,10 +275,26 @@ fn parse_deps(args: &[String]) -> Result<Command, String> {
     }
 }
 
+fn parse_deps_single_game(
+    subcmd: &str,
+    args: &[String],
+    build: fn(String) -> DepsCommand,
+) -> Result<Command, String> {
+    match args {
+        [flag] if is_help_flag(flag) => Ok(Command::Help),
+        [game] if !game.starts_with('-') => Ok(Command::Deps(build(game.clone()))),
+        [flag] => Err(format!("unknown flag `{flag}` for `rigg deps {subcmd}`")),
+        _ => Err(format!("usage: rigg deps {subcmd} <GAME>")),
+    }
+}
+
 fn parse_deps_pick(args: &[String]) -> Result<Command, String> {
     let mut game = None;
     let mut install = false;
     for arg in args {
+        if is_help_flag(arg) {
+            return Ok(Command::Help);
+        }
         if arg == "--install" || arg == "-i" {
             install = true;
         } else if arg.starts_with('-') {
@@ -272,6 +312,9 @@ fn parse_deps_add(args: &[String]) -> Result<Command, String> {
     let mut install = false;
     let mut positional = Vec::new();
     for arg in args {
+        if is_help_flag(arg) {
+            return Ok(Command::Help);
+        }
         if arg == "--install" || arg == "-i" {
             install = true;
         } else if arg.starts_with('-') {
@@ -294,7 +337,17 @@ fn parse_deps_add(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_deps_remove(args: &[String]) -> Result<Command, String> {
-    let Some((game, verbs)) = args.split_first() else {
+    let mut positional = Vec::new();
+    for arg in args {
+        if is_help_flag(arg) {
+            return Ok(Command::Help);
+        }
+        if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `rigg deps remove`"));
+        }
+        positional.push(arg.clone());
+    }
+    let Some((game, verbs)) = positional.split_first() else {
         return Err("usage: rigg deps remove <GAME> <VERB...>".to_owned());
     };
     if verbs.is_empty() {
@@ -307,38 +360,69 @@ fn parse_deps_remove(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_exec(args: &[String]) -> Result<Command, String> {
+    if args.first().is_some_and(|a| is_help_flag(a)) {
+        return Ok(Command::Help);
+    }
     let Some((game, rest)) = args.split_first() else {
         return Err(
-            "usage: rigg exec <GAME> [--in-prefix|--native] [OPTIONS] <COMPANION|EXE> [ARGS...]"
+            "usage: rigg exec <GAME> [--in-prefix|--native] [OPTIONS] [--] <COMPANION|EXE> [ARGS...]"
                 .to_owned(),
         );
     };
-    let mut mode = ExecMode::Auto;
-    let mut filtered = Vec::new();
-    let mut after_sep = false;
-
-    for arg in rest {
-        if after_sep {
-            filtered.push(arg.clone());
-            continue;
-        }
-        if arg == "--" {
-            after_sep = true;
-            filtered.push(arg.clone());
-        } else if arg == "--native" {
-            mode = ExecMode::Native;
-        } else if arg == "--in-prefix" {
-            mode = ExecMode::InPrefix;
-        } else {
-            filtered.push(arg.clone());
-        }
+    if game.starts_with('-') {
+        return Err(format!(
+            "expected <GAME> before `{game}` in `rigg exec <GAME> ...`"
+        ));
     }
 
-    let mut launch = parse_launch_args(&filtered)?;
-    let command = std::mem::take(&mut launch.command);
+    let mut mode = ExecMode::Auto;
+    let mut parsed = LaunchArgs::default();
+    let mut idx = 0;
+
+    while let Some(arg) = rest.get(idx) {
+        if is_help_flag(arg) {
+            return Ok(Command::Help);
+        }
+        if arg == "--" {
+            parsed.saw_separator = true;
+            parsed
+                .command
+                .extend(rest.get(idx + 1..).unwrap_or(&[]).iter().cloned());
+            break;
+        }
+        if arg == "--native" {
+            mode = ExecMode::Native;
+            idx += 1;
+            continue;
+        }
+        if arg == "--in-prefix" {
+            mode = ExecMode::InPrefix;
+            idx += 1;
+            continue;
+        }
+        if arg == "--game" || arg.starts_with("--game=") {
+            return Err("`rigg exec` already takes <GAME> positionally; omit `--game`".to_owned());
+        }
+        if let Some(step) = consume_common_launch_flag(rest, idx, &mut parsed)? {
+            idx += step;
+            continue;
+        }
+        if arg.starts_with("--") {
+            return Err(format!(
+                "unknown flag `{arg}` for `rigg exec` (use `--` before target args)"
+            ));
+        }
+
+        parsed
+            .command
+            .extend(rest.get(idx..).unwrap_or(&[]).iter().cloned());
+        break;
+    }
+
+    let command = std::mem::take(&mut parsed.command);
     let Some((target, extra_args)) = command.split_first() else {
         return Err(
-            "usage: rigg exec <GAME> [--in-prefix|--native] [OPTIONS] <COMPANION|EXE> [ARGS...]"
+            "usage: rigg exec <GAME> [--in-prefix|--native] [OPTIONS] [--] <COMPANION|EXE> [ARGS...]"
                 .to_owned(),
         );
     };
@@ -348,15 +432,29 @@ fn parse_exec(args: &[String]) -> Result<Command, String> {
         target: target.clone(),
         extra_args: extra_args.to_vec(),
         mode,
-        launch,
+        launch: parsed,
     })
 }
 
 fn parse_shell(args: &[String]) -> Result<Command, String> {
+    if args.first().is_some_and(|a| is_help_flag(a)) {
+        return Ok(Command::Help);
+    }
     let Some((game, rest)) = args.split_first() else {
         return Err("usage: rigg shell <GAME> [OPTIONS] [-- <COMMAND> [ARGS...]]".to_owned());
     };
+    if game.starts_with('-') {
+        return Err(format!(
+            "expected <GAME> before `{game}` in `rigg shell <GAME> ...`"
+        ));
+    }
+    if rest.first().is_some_and(|a| is_help_flag(a)) {
+        return Ok(Command::Help);
+    }
     let launch = parse_launch_args(rest)?;
+    if launch.explicit_game.is_some() {
+        return Err("`rigg shell` already takes <GAME> positionally; omit `--game`".to_owned());
+    }
     Ok(Command::Shell {
         game: game.clone(),
         launch,
@@ -369,10 +467,16 @@ fn parse_export_nix(args: &[String]) -> Result<Command, String> {
     let mut idx = 0;
 
     while let Some(arg) = args.get(idx) {
+        if is_help_flag(arg) {
+            return Ok(Command::Help);
+        }
         if arg == "--file" {
             let Some(path) = args.get(idx + 1) else {
                 return Err("--file requires a path".to_owned());
             };
+            if path.is_empty() {
+                return Err("--file requires a non-empty path".to_owned());
+            }
             file = Some(PathBuf::from(path));
             idx += 2;
         } else if let Some(path) = arg.strip_prefix("--file=") {
@@ -395,16 +499,29 @@ fn parse_export_nix(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_validate(args: &[String]) -> Result<Command, String> {
-    match args {
-        [] => Ok(Command::Validate { path: None }),
-        [path] => Ok(Command::Validate {
-            path: Some(PathBuf::from(path)),
-        }),
-        _ => Err("usage: rigg validate [PATH]".to_owned()),
+    let mut mode = ValidationMode::Full;
+    let mut path = None;
+    for arg in args {
+        if is_help_flag(arg) {
+            return Ok(Command::Help);
+        }
+        if arg == "--partial" {
+            mode = ValidationMode::Partial;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `rigg validate`"));
+        } else if path.is_none() {
+            path = Some(PathBuf::from(arg));
+        } else {
+            return Err("usage: rigg validate [--partial] [PATH]".to_owned());
+        }
     }
+    Ok(Command::Validate { path, mode })
 }
 
 fn parse_completions(args: &[String]) -> Result<Command, String> {
+    if args.first().is_some_and(|a| is_help_flag(a)) {
+        return Ok(Command::Help);
+    }
     let [shell] = args else {
         return Err("usage: rigg completions <bash|zsh|fish>".to_owned());
     };
@@ -424,53 +541,14 @@ fn parse_launch_args(args: &[String]) -> Result<LaunchArgs, String> {
 
     while let Some(arg) = args.get(idx) {
         if arg == "--" {
+            parsed.saw_separator = true;
             parsed
                 .command
                 .extend(args.get(idx + 1..).unwrap_or(&[]).iter().cloned());
             break;
         }
-        if arg == "--game" {
-            let Some(name) = args.get(idx + 1) else {
-                return Err("--game requires a value".to_owned());
-            };
-            parsed.explicit_game = Some(name.clone());
-            idx += 2;
-            continue;
-        }
-        if let Some(name) = arg.strip_prefix("--game=") {
-            if name.is_empty() {
-                return Err("--game requires a non-empty value".to_owned());
-            }
-            parsed.explicit_game = Some(name.to_owned());
-            idx += 1;
-            continue;
-        }
-        if arg == "--env" {
-            let Some(pair) = args.get(idx + 1) else {
-                return Err("--env requires KEY=VALUE".to_owned());
-            };
-            insert_env_pair(&mut parsed.extra_env, pair)?;
-            idx += 2;
-            continue;
-        }
-        if let Some(pair) = arg.strip_prefix("--env=") {
-            insert_env_pair(&mut parsed.extra_env, pair)?;
-            idx += 1;
-            continue;
-        }
-        if let Some(profile) = arg.strip_prefix('+')
-            && !profile.is_empty()
-        {
-            parsed.add_profiles.push(profile.to_owned());
-            idx += 1;
-            continue;
-        }
-        if let Some(profile) = arg.strip_prefix('-')
-            && !profile.is_empty()
-            && !profile.starts_with('-')
-        {
-            parsed.remove_profiles.push(profile.to_owned());
-            idx += 1;
+        if let Some(step) = consume_common_launch_flag(args, idx, &mut parsed)? {
+            idx += step;
             continue;
         }
         if arg.starts_with("--") {
@@ -487,6 +565,60 @@ fn parse_launch_args(args: &[String]) -> Result<LaunchArgs, String> {
     }
 
     Ok(parsed)
+}
+
+fn consume_common_launch_flag(
+    args: &[String],
+    idx: usize,
+    parsed: &mut LaunchArgs,
+) -> Result<Option<usize>, String> {
+    let Some(arg) = args.get(idx) else {
+        return Ok(None);
+    };
+
+    if arg == "--game" {
+        let Some(name) = args.get(idx + 1) else {
+            return Err("--game requires a value".to_owned());
+        };
+        if name.is_empty() {
+            return Err("--game requires a non-empty value".to_owned());
+        }
+        parsed.explicit_game = Some(name.clone());
+        return Ok(Some(2));
+    }
+    if let Some(name) = arg.strip_prefix("--game=") {
+        if name.is_empty() {
+            return Err("--game requires a non-empty value".to_owned());
+        }
+        parsed.explicit_game = Some(name.to_owned());
+        return Ok(Some(1));
+    }
+    if arg == "--env" {
+        let Some(pair) = args.get(idx + 1) else {
+            return Err("--env requires KEY=VALUE".to_owned());
+        };
+        insert_env_pair(&mut parsed.extra_env, pair)?;
+        return Ok(Some(2));
+    }
+    if let Some(pair) = arg.strip_prefix("--env=") {
+        insert_env_pair(&mut parsed.extra_env, pair)?;
+        return Ok(Some(1));
+    }
+    if let Some(profile) = arg.strip_prefix('+')
+        && !profile.is_empty()
+    {
+        parsed.add_profiles.push(profile.to_owned());
+        return Ok(Some(1));
+    }
+    if let Some(profile) = arg.strip_prefix('-')
+        && !profile.is_empty()
+        && !profile.starts_with('-')
+    {
+        parsed.remove_profiles.push(profile.to_owned());
+        return Ok(Some(1));
+    }
+
+    Ok(None)
 }
 
 fn insert_env_pair(map: &mut BTreeMap<String, String>, pair: &str) -> Result<(), String> {
@@ -545,9 +677,31 @@ mod tests {
                     remove_profiles: s(&["mangohud"]),
                     extra_env: BTreeMap::from([("PROTON_LOG".into(), "1".into())]),
                     command: s(&["game.exe", "--fullscreen"]),
+                    saw_separator: true,
                 },
                 steam_compat: false,
             }
         );
+    }
+
+    #[test]
+    fn exec_does_not_strip_flags_after_target_exe() {
+        let cmd = parse_args(&s(&["exec", "skyrim", "tool.exe", "--native"])).unwrap();
+        assert_eq!(
+            cmd,
+            Command::Exec {
+                game: "skyrim".into(),
+                target: "tool.exe".into(),
+                extra_args: s(&["--native"]),
+                mode: ExecMode::Auto,
+                launch: LaunchArgs::default(),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_empty_game_and_file_values() {
+        assert!(parse_args(&s(&["run", "--game", "", "--", "sh"])).is_err());
+        assert!(parse_args(&s(&["export-nix", "--file", ""])).is_err());
     }
 }

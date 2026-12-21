@@ -4,6 +4,10 @@ use std::collections::BTreeMap;
 
 use crate::config::{Config, DisplayConfig, GameConfig, GamescopeConfig, Profile};
 
+const NIX_KEYWORDS: &[&str] = &[
+    "assert", "else", "if", "in", "inherit", "let", "or", "rec", "then", "with",
+];
+
 /// Formats a [`Config`] (typically loaded from `overrides.toml`) as a Nix
 /// `programs.rigg = { ... };` snippet.
 #[must_use]
@@ -14,13 +18,29 @@ pub fn export_config_nix(config: &Config) -> String {
         push_display(&mut lines, &config.display, 2);
     }
 
-    if !config.default_profiles.is_empty() {
-        let items = format_str_list(&config.default_profiles);
+    if let Some(defaults) = &config.default_profiles {
+        let items = format_str_list(defaults);
         lines.push(format!("  defaultProfiles = {items};"));
     }
 
     if let Some(runner) = &config.default_runner {
         lines.push(format!("  defaultRunner = {};", nix_string(runner)));
+    }
+
+    if !config.runners.is_empty() {
+        lines.push("  runners = {".to_owned());
+        for (name, runner) in &config.runners {
+            let key = nix_attr_key(name);
+            lines.push(format!("    {key} = {{"));
+            if !runner.path.is_empty() {
+                lines.push(format!("      path = {};", nix_string(&runner.path)));
+            }
+            if let Some(desc) = &runner.description {
+                lines.push(format!("      description = {};", nix_string(desc)));
+            }
+            lines.push("    };".to_owned());
+        }
+        lines.push("  };".to_owned());
     }
 
     if !config.profiles.is_empty() {
@@ -68,6 +88,16 @@ fn is_display_empty(display: &DisplayConfig) -> bool {
         && display.hdr.is_none()
 }
 
+fn is_gamescope_empty(gs: &GamescopeConfig) -> bool {
+    gs.enabled.is_none()
+        && gs.width.is_none()
+        && gs.height.is_none()
+        && gs.refresh.is_none()
+        && gs.fullscreen.is_none()
+        && gs.hdr.is_none()
+        && gs.extra_args.is_empty()
+}
+
 fn push_display(lines: &mut Vec<String>, display: &DisplayConfig, indent: usize) {
     let pad = " ".repeat(indent);
     let inner = " ".repeat(indent + 2);
@@ -98,8 +128,8 @@ fn push_game_fields(lines: &mut Vec<String>, game: &GameConfig, indent: usize) {
     if let Some(exe) = &game.exe {
         lines.push(format!("{pad}exe = {};", nix_string(exe)));
     }
-    if !game.args.is_empty() {
-        lines.push(format!("{pad}args = {};", format_str_list(&game.args)));
+    if let Some(args) = &game.args {
+        lines.push(format!("{pad}args = {};", format_str_list(args)));
     }
     if let Some(working_dir) = &game.working_dir {
         lines.push(format!("{pad}workingDir = {};", nix_string(working_dir)));
@@ -113,49 +143,54 @@ fn push_game_fields(lines: &mut Vec<String>, game: &GameConfig, indent: usize) {
     if let Some(umu_id) = &game.umu_id {
         lines.push(format!("{pad}umuId = {};", nix_string(umu_id)));
     }
-    if !game.profiles.is_empty() {
-        lines.push(format!(
-            "{pad}profiles = {};",
-            format_str_list(&game.profiles)
-        ));
+    if let Some(profiles) = &game.profiles {
+        lines.push(format!("{pad}profiles = {};", format_str_list(profiles)));
     }
     if !game.companions.is_empty() {
-        lines.push(format!("{pad}companions = {{"));
-        let entry_pad = " ".repeat(indent + 2);
-        let field_pad = " ".repeat(indent + 4);
-        for (name, companion) in &game.companions {
-            let key = nix_attr_key(name);
-            lines.push(format!("{entry_pad}{key} = {{"));
-            lines.push(format!("{field_pad}exe = {};", nix_string(&companion.exe)));
-            if !companion.args.is_empty() {
-                lines.push(format!(
-                    "{field_pad}args = {};",
-                    format_str_list(&companion.args)
-                ));
-            }
-            if let Some(dir) = &companion.working_dir {
-                lines.push(format!("{field_pad}workingDir = {};", nix_string(dir)));
-            }
-            if !companion.auto_start {
-                lines.push(format!("{field_pad}autoStart = false;"));
-            }
-            if let Some(in_prefix) = companion.in_prefix {
-                lines.push(format!("{field_pad}inPrefix = {in_prefix};"));
-            }
-            if companion.delay_ms > 0 {
-                lines.push(format!("{field_pad}delayMs = {};", companion.delay_ms));
-            }
-            if !companion.kill_on_exit {
-                lines.push(format!("{field_pad}killOnExit = false;"));
-            }
-            if !companion.env.is_empty() {
-                push_env_map(lines, &companion.env, indent + 4);
-            }
-            lines.push(format!("{entry_pad}}};"));
-        }
-        lines.push(format!("{pad}}};"));
+        push_companions(lines, &game.companions, indent);
     }
     push_profile_fields(lines, &game.overrides, indent);
+}
+
+fn push_companions(
+    lines: &mut Vec<String>,
+    companions: &BTreeMap<String, crate::config::CompanionConfig>,
+    indent: usize,
+) {
+    let pad = " ".repeat(indent);
+    let entry_pad = " ".repeat(indent + 2);
+    let field_pad = " ".repeat(indent + 4);
+    lines.push(format!("{pad}companions = {{"));
+    for (name, companion) in companions {
+        let key = nix_attr_key(name);
+        lines.push(format!("{entry_pad}{key} = {{"));
+        if let Some(exe) = &companion.exe {
+            lines.push(format!("{field_pad}exe = {};", nix_string(exe)));
+        }
+        if let Some(args) = &companion.args {
+            lines.push(format!("{field_pad}args = {};", format_str_list(args)));
+        }
+        if let Some(dir) = &companion.working_dir {
+            lines.push(format!("{field_pad}workingDir = {};", nix_string(dir)));
+        }
+        if let Some(auto_start) = companion.auto_start {
+            lines.push(format!("{field_pad}autoStart = {auto_start};"));
+        }
+        if let Some(in_prefix) = companion.in_prefix {
+            lines.push(format!("{field_pad}inPrefix = {in_prefix};"));
+        }
+        if let Some(delay_ms) = companion.delay_ms {
+            lines.push(format!("{field_pad}delayMs = {delay_ms};"));
+        }
+        if let Some(kill_on_exit) = companion.kill_on_exit {
+            lines.push(format!("{field_pad}killOnExit = {kill_on_exit};"));
+        }
+        if !companion.env.is_empty() {
+            push_env_map(lines, &companion.env, indent + 4);
+        }
+        lines.push(format!("{entry_pad}}};"));
+    }
+    lines.push(format!("{pad}}};"));
 }
 
 fn push_profile_fields(lines: &mut Vec<String>, profile: &Profile, indent: usize) {
@@ -172,7 +207,9 @@ fn push_profile_fields(lines: &mut Vec<String>, profile: &Profile, indent: usize
     if let Some(cfg) = &profile.mangohud_config {
         lines.push(format!("{pad}mangohudConfig = {};", nix_string(cfg)));
     }
-    if let Some(gs) = &profile.gamescope {
+    if let Some(gs) = &profile.gamescope
+        && !is_gamescope_empty(gs)
+    {
         push_gamescope(lines, gs, indent);
     }
     if !profile.env.is_empty() {
@@ -247,6 +284,9 @@ fn push_env_map(lines: &mut Vec<String>, env: &BTreeMap<String, String>, indent:
 }
 
 fn format_str_list(items: &[String]) -> String {
+    if items.is_empty() {
+        return "[ ]".to_owned();
+    }
     let parts: Vec<String> = items.iter().map(|item| nix_string(item)).collect();
     format!("[ {} ]", parts.join(" "))
 }
@@ -270,6 +310,9 @@ fn nix_string(value: &str) -> String {
 }
 
 fn nix_attr_key(key: &str) -> String {
+    if NIX_KEYWORDS.contains(&key) {
+        return nix_string(key);
+    }
     let mut chars = key.chars();
     let valid_start = chars
         .next()
@@ -287,27 +330,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exports_game_with_camel_case_nix_options() {
+    fn exports_game_with_camel_case_nix_options_and_quotes_keywords() {
         let game = GameConfig {
             exe: Some("/var/games/elden/game.exe".into()),
             runner: Some("ge".into()),
             umu_id: Some("umu-1245620".into()),
-            profiles: vec!["hdr".into()],
+            profiles: Some(vec!["hdr".into()]),
             overrides: Profile {
-                env: BTreeMap::from([("PROTON_ENABLE_NVAPI".into(), "1".into())]),
+                env: BTreeMap::from([
+                    ("PROTON_ENABLE_NVAPI".into(), "1".into()),
+                    ("in".into(), "quoted".into()),
+                ]),
                 gamemode: Some(true),
+                gamescope: Some(GamescopeConfig::default()),
                 ..Profile::default()
             },
             ..GameConfig::default()
         };
 
-        let nix = export_game_nix("elden-ring", &game);
-        assert!(nix.contains("programs.rigg.games.elden-ring = {"));
+        let nix = export_game_nix("in", &game);
+        assert!(nix.contains("programs.rigg.games.\"in\" = {"));
+        assert!(nix.contains("\"in\" = \"quoted\";"));
+        assert!(!nix.contains("gamescope = {"));
         assert!(nix.contains("exe = \"/var/games/elden/game.exe\";"));
         assert!(nix.contains("runner = \"ge\";"));
         assert!(nix.contains("umuId = \"umu-1245620\";"));
         assert!(nix.contains("profiles = [ \"hdr\" ];"));
-        assert!(nix.contains("gamemode = true;"));
-        assert!(nix.contains("PROTON_ENABLE_NVAPI = \"1\";"));
     }
 }

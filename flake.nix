@@ -42,28 +42,43 @@
       mkBuildRustToolchain = pkgs: pkgs.rust-bin.stable.${toolchainChannel}.minimal;
       mkDevRustToolchain = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
-      mkRigg =
+      mkCrane =
         pkgs:
         let
-          lib = pkgs.lib;
           craneLib = (crane.mkLib pkgs).overrideToolchain mkBuildRustToolchain;
+          devCraneLib = (crane.mkLib pkgs).overrideToolchain mkDevRustToolchain;
           src = craneLib.cleanCargoSource ./.;
-
           commonArgs = {
             inherit src;
             pname = "rigg";
             version = workspaceVersion;
             strictDeps = true;
+          };
+          cargoArtifacts = craneLib.buildDepsOnly (commonArgs // { cargoExtraArgs = "-p rigg"; });
+          devCargoArtifacts = devCraneLib.buildDepsOnly commonArgs;
+        in
+        {
+          inherit
+            craneLib
+            devCraneLib
+            commonArgs
+            cargoArtifacts
+            devCargoArtifacts
+            ;
+        };
+
+      mkRigg =
+        pkgs:
+        let
+          lib = pkgs.lib;
+          c = mkCrane pkgs;
+        in
+        c.craneLib.buildPackage (
+          c.commonArgs
+          // {
+            inherit (c) cargoArtifacts;
             cargoExtraArgs = "-p rigg";
             doCheck = false;
-          };
-
-          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-        in
-        craneLib.buildPackage (
-          commonArgs
-          // {
-            inherit cargoArtifacts;
             nativeBuildInputs = [ pkgs.installShellFiles ];
 
             postInstall = lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
@@ -82,38 +97,57 @@
             };
           }
         );
+
       mkRiggCompat =
         pkgs: riggPkg:
-        pkgs.runCommand "rigg-steamcompattool" { } ''
-          mkdir -p $out
-          cat > $out/compatibilitytool.vdf <<'EOF'
-          "compatibilitytools"
-          {
-            "compat_tools"
+        pkgs.stdenvNoCC.mkDerivation {
+          pname = "rigg-steamcompattool";
+          version = riggPkg.version or workspaceVersion;
+          dontUnpack = true;
+          outputs = [
+            "out"
+            "steamcompattool"
+          ];
+
+          installPhase = ''
+            mkdir -p $out $steamcompattool
+            cat > $steamcompattool/compatibilitytool.vdf <<'EOF'
+            "compatibilitytools"
             {
-              "rigg"
+              "compat_tools"
               {
-                "install_path" "."
-                "display_name" "rigg"
-                "from_oslist"  "windows"
-                "to_oslist"    "linux"
+                "rigg"
+                {
+                  "install_path" "."
+                  "display_name" "rigg"
+                  "from_oslist"  "windows"
+                  "to_oslist"    "linux"
+                }
               }
             }
-          }
-          EOF
-          cat > $out/toolmanifest.vdf <<'EOF'
-          "manifest"
-          {
-            "version" "2"
-            "commandline" "/rigg-compat %verb%"
-          }
-          EOF
-          cat > $out/rigg-compat <<EOF
-          #!${pkgs.runtimeShell}
-          exec ${pkgs.lib.getExe riggPkg} steam-compat "\$@"
-          EOF
-          chmod +x $out/rigg-compat
-        '';
+            EOF
+            cat > $steamcompattool/toolmanifest.vdf <<'EOF'
+            "manifest"
+            {
+              "version" "2"
+              "commandline" "/rigg-compat %verb%"
+            }
+            EOF
+            cat > $steamcompattool/rigg-compat <<EOF
+            #!${pkgs.runtimeShell}
+            exec ${pkgs.lib.getExe riggPkg} steam-compat "\$@"
+            EOF
+            chmod +x $steamcompattool/rigg-compat
+            ln -s $steamcompattool $out/steamcompattool
+          '';
+
+          meta = {
+            description = "Steam Play compatibility tool wrapper for rigg";
+            homepage = "https://github.com/flyewic/rigg";
+            license = pkgs.lib.licenses.asl20;
+            platforms = supportedSystems;
+          };
+        };
     in
     {
       packages = forAllSystems (
@@ -130,14 +164,18 @@
 
       overlays.default = final: _prev: {
         rigg = self.packages.${final.stdenv.hostPlatform.system}.rigg;
+        rigg-compat = self.packages.${final.stdenv.hostPlatform.system}.rigg-compat;
       };
 
-      nixosModules.default = import ./nix/nixos-module.nix { inherit self; };
-      hjemModules.default = import ./nix/hjem-module.nix { inherit self; };
+      formatter = forAllSystems ({ pkgs, ... }: pkgs.nixfmt);
+
+      nixosModules.default = import ./nix/nixos-module.nix { inherit self mkRiggCompat; };
+      hjemModules.default = import ./nix/hjem-module.nix { inherit self mkRiggCompat; };
 
       checks = forAllSystems (
         { pkgs, system }:
         let
+          c = mkCrane pkgs;
           rigg = self.packages.${system}.rigg;
           sampleConfig = pkgs.writeText "rigg-sample.json" (
             builtins.toJSON {
@@ -188,6 +226,39 @@
                   };
                   defaultProfiles = [ "base" ];
                   profiles.base.systemdScope = true;
+                  games.cs2 = {
+                    steamAppId = 730;
+                    runner = "native";
+                    profiles = [ "base" ];
+                  };
+                };
+              }
+            ];
+          };
+          hjemEval = nixpkgs.lib.evalModules {
+            class = "hjem";
+            specialArgs = { inherit pkgs; };
+            modules = [
+              self.hjemModules.default
+              {
+                options.xdg.config.files = nixpkgs.lib.mkOption {
+                  type = nixpkgs.lib.types.attrsOf nixpkgs.lib.types.anything;
+                  default = { };
+                };
+                options.xdg.data.files = nixpkgs.lib.mkOption {
+                  type = nixpkgs.lib.types.attrsOf nixpkgs.lib.types.anything;
+                  default = { };
+                };
+                config.programs.rigg = {
+                  enable = true;
+                  # Cross-layer reference to a profile/runner defined in NixOS:
+                  defaultProfiles = [ "base" ];
+                  defaultRunner = "ge";
+                  games.elden-ring = {
+                    steamAppId = 1245620;
+                    profiles = [ "hdr" ];
+                    deps = [ "vcrun2022" ];
+                  };
                 };
               }
             ];
@@ -199,6 +270,25 @@
             touch $out
           '';
           nixos-module = nixosTest.config.environment.etc."rigg/config.json".source;
+          hjem-module = hjemEval.config.xdg.config.files."rigg/nix.json".source;
+          cargo-clippy = c.devCraneLib.cargoClippy (
+            c.commonArgs
+            // {
+              cargoArtifacts = c.devCargoArtifacts;
+              cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
+            }
+          );
+          cargo-test = c.devCraneLib.cargoTest (
+            c.commonArgs
+            // {
+              cargoArtifacts = c.devCargoArtifacts;
+              cargoTestExtraArgs = "--workspace";
+            }
+          );
+          nixfmt = pkgs.runCommand "rigg-nixfmt-check" { } ''
+            ${pkgs.lib.getExe pkgs.nixfmt} --check ${./flake.nix} ${./nix/options.nix} ${./nix/nixos-module.nix} ${./nix/hjem-module.nix}
+            touch $out
+          '';
         }
       );
 

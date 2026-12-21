@@ -22,10 +22,10 @@ pub use deps::{
 };
 pub use export::{export_config_nix, export_game_nix};
 pub use plan::{
-    ExecMode, LaunchPlan, PlanError, PlanRequest, PlannedCompanion, ProvenanceEntry, SettingSource,
-    build_exec_plan, build_launch_plan,
+    ExecMode, LaunchMode, LaunchPlan, PlanError, PlanRequest, PlannedCompanion, ProvenanceEntry,
+    SettingSource, build_exec_plan, build_launch_plan,
 };
 pub use steam_compat::{
     SteamCompatError, SteamCompatPlan, SteamCompatRequest, build_steam_compat_plan,
 };
-pub use validate::{ValidationError, validate_config};
+pub use validate::{ValidationError, ValidationMode, validate_config, validate_config_with_mode};

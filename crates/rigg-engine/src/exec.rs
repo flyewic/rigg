@@ -1,19 +1,22 @@
-//! Process execution, environment application, and guaranteed post-hook teardown.
+//! Process execution, signal forwarding, process-group companion teardown, and hooks.
 
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rigg_core::{LaunchPlan, PlannedCompanion};
+use rustix::process::{Pid, Signal, kill_process_group};
+use signal_hook::consts::signal::{SIGINT, SIGTERM};
 
 use crate::EngineError;
 
 /// Result of executing a [`LaunchPlan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionOutcome {
-    /// Exit code returned by the launched process (128 + signal or 1 on unknown).
+    /// Exit code returned by the launched process (`128 + signal` on signal termination).
     pub exit_code: i32,
     /// Non-fatal errors reported by post-exit hooks.
     pub post_hook_errors: Vec<String>,
@@ -26,15 +29,21 @@ struct RunningCompanion {
     kill_on_exit: bool,
 }
 
+struct CompanionState {
+    exited: bool,
+    running: Vec<RunningCompanion>,
+    errors: Vec<String>,
+}
+
 /// Executes `plan`, running pre-hooks, spawning the planned command (and any auto-start companions),
-/// and always running teardown and post-hooks.
+/// forwarding `SIGTERM`/`SIGINT`, and always running process-group teardown and post-hooks.
 ///
 /// # Errors
 ///
 /// Returns [`EngineError`] if a pre-hook fails or the target program cannot be spawned.
 pub fn execute_plan(plan: &LaunchPlan) -> Result<ExecutionOutcome, EngineError> {
     for hook in &plan.pre_hooks {
-        run_hook(hook).map_err(|detail| EngineError::PreHookFailed {
+        run_hook(hook, plan).map_err(|detail| EngineError::PreHookFailed {
             command: hook.clone(),
             detail,
         })?;
@@ -42,6 +51,198 @@ pub fn execute_plan(plan: &LaunchPlan) -> Result<ExecutionOutcome, EngineError> 
 
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args);
+    if let Some(dir) = &plan.working_dir {
+        cmd.current_dir(dir);
+    }
+    for key in &plan.unset_env {
+        cmd.env_remove(key);
+    }
+    cmd.envs(&plan.env);
+
+    let mut main_child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(source) => {
+            let post_hook_errors = run_post_hooks(&plan.post_hooks, plan);
+            return Err(EngineError::SpawnFailed {
+                program: plan.program.clone(),
+                source,
+                post_hook_errors,
+            });
+        }
+    };
+
+    let state = Arc::new((
+        Mutex::new(CompanionState {
+            exited: false,
+            running: Vec::new(),
+            errors: Vec::new(),
+        }),
+        Condvar::new(),
+    ));
+
+    let mut delay_threads = Vec::new();
+    for companion in &plan.companions {
+        if companion.delay_ms == 0 {
+            if let Ok(mut guard) = state.0.lock() {
+                spawn_companion_locked(companion, &mut guard);
+            }
+        } else {
+            let comp = companion.clone();
+            let state_ref = Arc::clone(&state);
+            delay_threads.push(thread::spawn(move || {
+                let (lock, cvar) = &*state_ref;
+                if let Ok(initial_guard) = lock.lock() {
+                    let wait_res = cvar.wait_timeout_while(
+                        initial_guard,
+                        Duration::from_millis(comp.delay_ms),
+                        |st| !st.exited,
+                    );
+                    if let Ok((mut state_guard, _)) = wait_res
+                        && !state_guard.exited
+                    {
+                        spawn_companion_locked(&comp, &mut state_guard);
+                    }
+                }
+            }));
+        }
+    }
+
+    let wait_result = wait_with_signal_forwarding(&mut main_child);
+
+    if let Ok(mut guard) = state.0.lock() {
+        guard.exited = true;
+    }
+    state.1.notify_all();
+
+    for handle in delay_threads {
+        drop(handle.join());
+    }
+
+    let companion_errors = if let Ok(mut guard) = state.0.lock() {
+        cleanup_companions(&mut guard.running);
+        std::mem::take(&mut guard.errors)
+    } else {
+        Vec::new()
+    };
+
+    let post_hook_errors = run_post_hooks(&plan.post_hooks, plan);
+
+    let status = wait_result.map_err(|source| EngineError::SpawnFailed {
+        program: plan.program.clone(),
+        source,
+        post_hook_errors: post_hook_errors.clone(),
+    })?;
+
+    Ok(ExecutionOutcome {
+        exit_code: status_to_code(status),
+        post_hook_errors,
+        companion_errors,
+    })
+}
+
+fn wait_with_signal_forwarding(child: &mut Child) -> std::io::Result<ExitStatus> {
+    let term_flag = Arc::new(AtomicBool::new(false));
+    let int_flag = Arc::new(AtomicBool::new(false));
+    let term_id = signal_hook::flag::register(SIGTERM, Arc::clone(&term_flag)).ok();
+    let int_id = signal_hook::flag::register(SIGINT, Arc::clone(&int_flag)).ok();
+
+    let mut forwarded = false;
+    let result = loop {
+        if let Some(status) = child.try_wait()? {
+            break Ok(status);
+        }
+        if !forwarded && (term_flag.load(Ordering::Relaxed) || int_flag.load(Ordering::Relaxed)) {
+            let sig = if term_flag.load(Ordering::Relaxed) {
+                Signal::TERM
+            } else {
+                Signal::INT
+            };
+            if let Ok(raw_pid) = i32::try_from(child.id())
+                && let Some(pid) = Pid::from_raw(raw_pid)
+            {
+                let _ignored = rustix::process::kill_process(pid, sig);
+            }
+            forwarded = true;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    if let Some(id) = term_id {
+        signal_hook::low_level::unregister(id);
+    }
+    if let Some(id) = int_id {
+        signal_hook::low_level::unregister(id);
+    }
+    result
+}
+
+fn spawn_companion_locked(companion: &PlannedCompanion, state: &mut CompanionState) {
+    let mut cmd = Command::new(&companion.program);
+    cmd.args(&companion.args);
+    if let Some(dir) = &companion.working_dir {
+        cmd.current_dir(dir);
+    }
+    for key in &companion.unset_env {
+        cmd.env_remove(key);
+    }
+    cmd.envs(&companion.env);
+    if companion.kill_on_exit {
+        cmd.process_group(0);
+    }
+
+    match cmd.spawn() {
+        Ok(child) => state.running.push(RunningCompanion {
+            child,
+            kill_on_exit: companion.kill_on_exit,
+        }),
+        Err(err) => state.errors.push(format!(
+            "companion `{}` (`{}`) failed to spawn: {err}",
+            companion.name, companion.program
+        )),
+    }
+}
+
+fn cleanup_companions(running: &mut [RunningCompanion]) {
+    // Phase 1: send SIGTERM to each kill_on_exit companion's entire process group.
+    for item in &mut *running {
+        if !item.kill_on_exit {
+            continue;
+        }
+        if let Ok(raw_pid) = i32::try_from(item.child.id())
+            && let Some(pgid) = Pid::from_raw(raw_pid)
+        {
+            let _ignored = kill_process_group(pgid, Signal::TERM);
+        }
+    }
+
+    // Phase 2: allow brief graceful shutdown, then escalate to SIGKILL on the process group.
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    for item in &mut *running {
+        if !item.kill_on_exit {
+            continue;
+        }
+        loop {
+            if matches!(item.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                if let Ok(raw_pid) = i32::try_from(item.child.id())
+                    && let Some(pgid) = Pid::from_raw(raw_pid)
+                {
+                    let _ignored = kill_process_group(pgid, Signal::KILL);
+                }
+                drop(item.child.kill());
+                drop(item.child.wait());
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn run_hook(command: &str, plan: &LaunchPlan) -> Result<(), String> {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(command);
     if let Some(dir) = &plan.working_dir
         && std::path::Path::new(dir).is_dir()
     {
@@ -52,127 +253,7 @@ pub fn execute_plan(plan: &LaunchPlan) -> Result<ExecutionOutcome, EngineError> 
     }
     cmd.envs(&plan.env);
 
-    let spawn_result = cmd.spawn();
-    let mut main_child = match spawn_result {
-        Ok(child) => child,
-        Err(source) => {
-            let _post_errors = run_post_hooks(&plan.post_hooks);
-            return Err(EngineError::SpawnFailed {
-                program: plan.program.clone(),
-                source,
-            });
-        }
-    };
-
-    let game_exited = Arc::new(AtomicBool::new(false));
-    let running: Arc<Mutex<Vec<RunningCompanion>>> = Arc::new(Mutex::new(Vec::new()));
-    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut delay_threads = Vec::new();
-
-    for companion in &plan.companions {
-        if companion.delay_ms == 0 {
-            spawn_companion_into(companion, &running, &errors);
-        } else {
-            let comp = companion.clone();
-            let exited = Arc::clone(&game_exited);
-            let running_ref = Arc::clone(&running);
-            let errors_ref = Arc::clone(&errors);
-            delay_threads.push(thread::spawn(move || {
-                if wait_delay_or_exit(comp.delay_ms, &exited) {
-                    spawn_companion_into(&comp, &running_ref, &errors_ref);
-                }
-            }));
-        }
-    }
-
-    let wait_result = main_child.wait();
-    game_exited.store(true, Ordering::SeqCst);
-
-    for handle in delay_threads {
-        drop(handle.join());
-    }
-
-    cleanup_companions(&running);
-    let post_hook_errors = run_post_hooks(&plan.post_hooks);
-    let companion_errors = errors.lock().map_or_default(|guard| guard.clone());
-
-    let status = wait_result.map_err(|source| EngineError::SpawnFailed {
-        program: plan.program.clone(),
-        source,
-    })?;
-
-    Ok(ExecutionOutcome {
-        exit_code: status_to_code(status),
-        post_hook_errors,
-        companion_errors,
-    })
-}
-
-fn wait_delay_or_exit(delay_ms: u64, game_exited: &AtomicBool) -> bool {
-    let mut remaining = delay_ms;
-    while remaining > 0 {
-        if game_exited.load(Ordering::SeqCst) {
-            return false;
-        }
-        let step = remaining.min(100);
-        thread::sleep(Duration::from_millis(step));
-        remaining -= step;
-    }
-    !game_exited.load(Ordering::SeqCst)
-}
-
-fn spawn_companion_into(
-    companion: &PlannedCompanion,
-    running: &Arc<Mutex<Vec<RunningCompanion>>>,
-    errors: &Arc<Mutex<Vec<String>>>,
-) {
-    let mut cmd = Command::new(&companion.program);
-    cmd.args(&companion.args);
-    if let Some(dir) = &companion.working_dir
-        && std::path::Path::new(dir).is_dir()
-    {
-        cmd.current_dir(dir);
-    }
-    for key in &companion.unset_env {
-        cmd.env_remove(key);
-    }
-    cmd.envs(&companion.env);
-
-    match cmd.spawn() {
-        Ok(child) => {
-            if let Ok(mut guard) = running.lock() {
-                guard.push(RunningCompanion {
-                    child,
-                    kill_on_exit: companion.kill_on_exit,
-                });
-            }
-        }
-        Err(err) => {
-            if let Ok(mut guard) = errors.lock() {
-                guard.push(format!(
-                    "companion `{}` (`{}`) failed to spawn: {err}",
-                    companion.name, companion.program
-                ));
-            }
-        }
-    }
-}
-
-fn cleanup_companions(running: &Arc<Mutex<Vec<RunningCompanion>>>) {
-    if let Ok(mut guard) = running.lock() {
-        for item in guard.iter_mut() {
-            if item.kill_on_exit {
-                drop(item.child.kill());
-                drop(item.child.wait());
-            }
-        }
-    }
-}
-
-fn run_hook(command: &str) -> Result<(), String> {
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(command)
+    let status = cmd
         .status()
         .map_err(|err| format!("failed to spawn shell: {err}"))?;
     if status.success() {
@@ -182,18 +263,24 @@ fn run_hook(command: &str) -> Result<(), String> {
     }
 }
 
-fn run_post_hooks(hooks: &[String]) -> Vec<String> {
+fn run_post_hooks(hooks: &[String], plan: &LaunchPlan) -> Vec<String> {
     let mut errors = Vec::new();
     for hook in hooks {
-        if let Err(detail) = run_hook(hook) {
+        if let Err(detail) = run_hook(hook, plan) {
             errors.push(format!("post-hook `{hook}` failed: {detail}"));
         }
     }
     errors
 }
 
-fn status_to_code(status: ExitStatus) -> i32 {
-    status.code().unwrap_or(1)
+pub(crate) fn status_to_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    if let Some(sig) = status.signal() {
+        return 128 + sig;
+    }
+    1
 }
 
 /// Lists active `rigg-*.scope` units in the user's systemd instance.
@@ -205,6 +292,7 @@ pub fn list_active_scopes() -> Result<Vec<String>, EngineError> {
     let output = Command::new("systemctl")
         .args([
             "--user",
+            "--no-pager",
             "list-units",
             "--type=scope",
             "--state=active",
@@ -216,8 +304,13 @@ pub fn list_active_scopes() -> Result<Vec<String>, EngineError> {
         .map_err(|err| EngineError::SystemctlFailed(err.to_string()))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(EngineError::SystemctlFailed(stderr.trim().to_owned()));
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let detail = if stderr.is_empty() {
+            format!("exited with code {}", status_to_code(output.status))
+        } else {
+            stderr
+        };
+        return Err(EngineError::SystemctlFailed(detail));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -233,8 +326,15 @@ pub fn list_active_scopes() -> Result<Vec<String>, EngineError> {
 ///
 /// # Errors
 ///
-/// Returns [`EngineError::SystemctlFailed`] if no unique active scope matches or `systemctl stop` fails.
+/// Returns [`EngineError::SystemctlFailed`] if `query` is empty, no unique active scope matches,
+/// or `systemctl stop` fails.
 pub fn stop_scope(query: &str) -> Result<String, EngineError> {
+    if query.trim().is_empty() {
+        return Err(EngineError::SystemctlFailed(
+            "scope query must not be empty".to_owned(),
+        ));
+    }
+
     let active = list_active_scopes()?;
     let matches: Vec<String> = if active.iter().any(|u| u == query) {
         vec![query.to_owned()]
@@ -257,16 +357,22 @@ pub fn stop_scope(query: &str) -> Result<String, EngineError> {
         }
     };
 
-    let status = Command::new("systemctl")
-        .args(["--user", "stop", &unit])
-        .status()
+    let output = Command::new("systemctl")
+        .args(["--user", "--no-pager", "stop", &unit])
+        .output()
         .map_err(|err| EngineError::SystemctlFailed(err.to_string()))?;
 
-    if !status.success() {
-        return Err(EngineError::SystemctlFailed(format!(
-            "`systemctl --user stop {unit}` exited with code {}",
-            status_to_code(status)
-        )));
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let detail = if stderr.is_empty() {
+            format!(
+                "`systemctl --user stop {unit}` exited with code {}",
+                status_to_code(output.status)
+            )
+        } else {
+            stderr
+        };
+        return Err(EngineError::SystemctlFailed(detail));
     }
 
     Ok(unit)
@@ -282,15 +388,16 @@ pub fn spawn_shell(plan: &LaunchPlan, command: &[String]) -> Result<i32, EngineE
     {
         (first.clone(), rest.to_vec())
     } else {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned());
         (shell, Vec::new())
     };
 
     let mut cmd = Command::new(&program);
     cmd.args(&args);
-    if let Some(dir) = &plan.working_dir
-        && std::path::Path::new(dir).is_dir()
-    {
+    if let Some(dir) = &plan.working_dir {
         cmd.current_dir(dir);
     }
     for key in &plan.unset_env {
@@ -301,9 +408,11 @@ pub fn spawn_shell(plan: &LaunchPlan, command: &[String]) -> Result<i32, EngineE
         cmd.env("RIGG_SHELL_GAME", game);
     }
 
-    let status = cmd
-        .status()
-        .map_err(|source| EngineError::SpawnFailed { program, source })?;
+    let status = cmd.status().map_err(|source| EngineError::SpawnFailed {
+        program,
+        source,
+        post_hook_errors: Vec::new(),
+    })?;
     Ok(status_to_code(status))
 }
 
@@ -314,17 +423,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn executes_command_and_runs_post_hooks_on_failure() {
+    fn executes_command_and_runs_post_hooks_with_plan_env_on_failure() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");
         let plan = LaunchPlan {
             program: "sh".into(),
             args: vec!["-c".into(), "exit 7".into()],
             working_dir: None,
-            env: BTreeMap::new(),
+            env: BTreeMap::from([("HOOK_VAL".into(), "from-plan".into())]),
             unset_env: Vec::new(),
             pre_hooks: Vec::new(),
-            post_hooks: vec![format!("touch '{}'", marker.display())],
+            post_hooks: vec![format!("echo \"$HOOK_VAL\" > '{}'", marker.display())],
             deps: Vec::new(),
             companions: Vec::new(),
             matched_game: None,
@@ -335,6 +444,15 @@ mod tests {
         let outcome = execute_plan(&plan).unwrap();
         assert_eq!(outcome.exit_code, 7);
         assert_eq!(outcome.post_hook_errors, Vec::<String>::new());
-        assert!(marker.exists());
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap().trim(),
+            "from-plan"
+        );
+    }
+
+    #[test]
+    fn stop_scope_rejects_empty_query() {
+        assert!(stop_scope("").is_err());
+        assert!(stop_scope("   ").is_err());
     }
 }

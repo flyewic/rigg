@@ -1,4 +1,4 @@
-{ self }:
+{ self, mkRiggCompat }:
 {
   config,
   lib,
@@ -16,17 +16,18 @@ let
   cfg = config.programs.rigg;
 
   gamescopePath =
-    if config.programs.gamescope.enable then
-      if config.programs.gamescope.capSysNice then
-        "/run/wrappers/bin/gamescope"
-      else
-        "${pkgs.gamescope}/bin/gamescope"
+    if config.programs.gamescope.enable && config.programs.gamescope.capSysNice then
+      "${config.security.wrapperDir}/gamescope"
     else
       null;
 
   tools = {
-    systemd_run = "${pkgs.systemd}/bin/systemd-run";
-    gamemoderun = lib.optionalString config.programs.gamemode.enable "${pkgs.gamemode}/bin/gamemoderun";
+    systemd_run = "${config.systemd.package}/bin/systemd-run";
+    gamemoderun =
+      if config.programs.gamemode.enable then
+        "${config.programs.gamemode.package}/bin/gamemoderun"
+      else
+        null;
     gamescope = gamescopePath;
     mangohud = if cfg.mangohudPackage != null then "${cfg.mangohudPackage}/bin/mangohud" else null;
     umu_run = if cfg.umuPackage != null then "${cfg.umuPackage}/bin/umu-run" else null;
@@ -43,8 +44,14 @@ let
     name = "rigg-system-config";
     tools = nonEmptyTools;
   };
+
+  steamRunnerPackages = lib.filter (p: p != null && p ? steamcompattool) (
+    lib.mapAttrsToList (_: r: r.package) cfg.runners
+  );
 in
 {
+  _class = "nixos";
+
   options.programs.rigg = shared.commonOptions // {
     enable = mkEnableOption "rigg composable NixOS game runner";
 
@@ -54,10 +61,17 @@ in
       description = "The rigg package to install.";
     };
 
+    compatPackage = mkOption {
+      type = types.package;
+      default = mkRiggCompat pkgs cfg.package;
+      defaultText = lib.literalExpression "mkRiggCompat pkgs config.programs.rigg.package";
+      description = "The rigg Steam compatibility tool package wrapping `programs.rigg.package`.";
+    };
+
     wireSteamCompatTools = mkOption {
       type = types.bool;
       default = true;
-      description = "Automatically add registered runners to programs.steam.extraCompatPackages.";
+      description = "Automatically add registered Steam-compatible runners to programs.steam.extraCompatPackages.";
     };
 
     enableSteamCompatTool = mkOption {
@@ -86,8 +100,8 @@ in
 
     fzfPackage = mkOption {
       type = types.nullOr types.package;
-      default = pkgs.fzf;
-      description = "fzf package used by interactive pickers like `rigg deps`.";
+      default = null;
+      description = "Optional fzf package whose binary path is baked into /etc/rigg/config.json (falls back to `fzf` on PATH).";
     };
   };
 
@@ -96,10 +110,9 @@ in
 
     environment.etc."rigg/config.json".source = configFile;
 
-    programs.steam.extraCompatPackages =
-      (lib.optionals cfg.enableSteamCompatTool [
-        self.packages.${pkgs.stdenv.hostPlatform.system}.rigg-compat
-      ])
-      ++ (lib.optionals cfg.wireSteamCompatTools (lib.mapAttrsToList (_: r: r.package) cfg.runners));
+    programs.steam.extraCompatPackages = mkIf config.programs.steam.enable (
+      (lib.optionals cfg.enableSteamCompatTool [ cfg.compatPackage ])
+      ++ (lib.optionals cfg.wireSteamCompatTools steamRunnerPackages)
+    );
   };
 }

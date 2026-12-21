@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 dirs.workspace = true
 rigg-core.workspace = true
+rustix.workspace = true
+signal-hook.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

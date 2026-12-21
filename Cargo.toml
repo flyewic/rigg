@@ -21,8 +21,10 @@ rigg-engine = { path = "crates/rigg-engine" }
 anyhow = "1.0"
 cargo_metadata = "0.23"
 dirs = "6.0"
+rustix = { version = "1", default-features = false, features = ["process"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+signal-hook = "0.3"
 tempfile = "3"
 thiserror = "2.0"
 toml = "1.0"

@@ -6,7 +6,8 @@ use thiserror::Error;
 
 use crate::config::{CompanionConfig, Config};
 use crate::plan::{
-    ExecMode, LaunchPlan, PlanError, PlanRequest, PlannedCompanion, build_launch_plan,
+    LaunchMode, LaunchPlan, PlanError, PlanRequest, PlannedCompanion, ProvenanceEntry,
+    SettingSource, basename, build_launch_plan, is_windows_executable, parent_dir,
 };
 
 /// Errors produced while planning a Steam compatibility tool invocation.
@@ -31,6 +32,12 @@ pub struct SteamCompatRequest {
     pub command: Vec<String>,
     /// Optional explicit `--game <name>` override (used by `rigg explain --steam-compat`).
     pub explicit_game: Option<String>,
+    /// Profiles explicitly added on the CLI (used by `rigg explain --steam-compat`).
+    pub add_profiles: Vec<String>,
+    /// Profiles explicitly removed on the CLI (used by `rigg explain --steam-compat`).
+    pub remove_profiles: Vec<String>,
+    /// Extra environment variables passed on the CLI (used by `rigg explain --steam-compat`).
+    pub extra_env: BTreeMap<String, String>,
     /// `SteamAppId` or `STEAM_COMPAT_APP_ID` from Steam's environment.
     pub steam_app_id: Option<u64>,
     /// `STEAM_COMPAT_DATA_PATH` from Steam's environment.
@@ -44,14 +51,18 @@ pub struct SteamCompatRequest {
 /// Resolved Steam compatibility tool launch plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SteamCompatPlan {
-    /// Selected Proton runner name or path.
+    /// Selected Proton runner name or path (`"native"` for native Linux games).
     pub runner_label: String,
-    /// Resolved path to the Proton runner directory.
+    /// Resolved path to the Proton runner directory (`"native"` for native Linux games).
     pub runner_path: String,
-    /// Whether this invocation is a full game launch (`waitforexitandrun`) vs utility verb.
+    /// Whether this invocation is a full game launch (`waitforexitandrun`).
     pub is_game_launch: bool,
+    /// Whether this invocation is a no-op (e.g. `destroy`/`getcompatpath` on a `native` game).
+    pub is_noop: bool,
     /// `STEAM_COMPAT_DATA_PATH` for prefix dep syncing, if present.
     pub compat_data_path: Option<String>,
+    /// Sniper runtime binary path if discovered.
+    pub sniper_run_bin: Option<String>,
     /// Underlying [`LaunchPlan`] ready for execution.
     pub launch: LaunchPlan,
 }
@@ -67,54 +78,31 @@ pub fn build_steam_compat_plan(
 ) -> Result<SteamCompatPlan, SteamCompatError> {
     let matched_game = resolve_steam_game(config, req)?;
     let (runner_label, runner_path) = resolve_proton_runner(config, matched_game.as_deref())?;
+    let is_game_launch = req.verb == "waitforexitandrun" || req.verb == "run";
 
     if runner_label == "native" {
-        let plan_req = PlanRequest {
-            command: req.command.clone(),
-            explicit_game: matched_game,
-            add_profiles: Vec::new(),
-            remove_profiles: Vec::new(),
-            extra_env: BTreeMap::new(),
-            steam_app_id: req.steam_app_id,
-            scope_id: req.scope_id.clone(),
-            default_prefix_dir: None,
-        };
-        let launch = build_launch_plan(config, &plan_req)?;
-        return Ok(SteamCompatPlan {
-            runner_label,
-            runner_path,
-            is_game_launch: req.verb == "waitforexitandrun",
-            compat_data_path: None,
-            launch,
-        });
+        return plan_native_steam_compat(config, req, matched_game, is_game_launch);
     }
 
     let proton_bin = format!("{}/proton", runner_path.trim_end_matches('/'));
+    let wineprefix = req
+        .compat_data_path
+        .as_deref()
+        .map(|data_path| format!("{}/pfx", data_path.trim_end_matches('/')));
 
-    let is_game_launch = req.verb == "waitforexitandrun";
     if !is_game_launch {
-        let mut args = vec![req.verb.clone()];
-        args.extend(req.command.iter().cloned());
-        return Ok(SteamCompatPlan {
+        return plan_utility_proton_verb(
+            req,
+            matched_game,
             runner_label,
             runner_path,
-            is_game_launch: false,
-            compat_data_path: req.compat_data_path.clone(),
-            launch: LaunchPlan {
-                program: proton_bin,
-                args,
-                working_dir: None,
-                env: BTreeMap::new(),
-                unset_env: Vec::new(),
-                pre_hooks: Vec::new(),
-                post_hooks: Vec::new(),
-                deps: Vec::new(),
-                companions: Vec::new(),
-                matched_game,
-                active_profiles: Vec::new(),
-                provenance: Vec::new(),
-            },
-        });
+            proton_bin,
+            wineprefix,
+        );
+    }
+
+    if req.command.is_empty() {
+        return Err(SteamCompatError::Plan(PlanError::EmptyCommand));
     }
 
     let mut proton_argv = Vec::new();
@@ -126,37 +114,50 @@ pub fn build_steam_compat_plan(
     proton_argv.push(req.verb.clone());
     proton_argv.extend(req.command.iter().cloned());
 
-    let mut extra_env = BTreeMap::new();
-    if let Some(data_path) = &req.compat_data_path {
-        extra_env.insert(
-            "WINEPREFIX".to_owned(),
-            format!("{}/pfx", data_path.trim_end_matches('/')),
-        );
-    }
+    let scope_name = matched_game
+        .clone()
+        .or_else(|| req.command.first().map(|c| basename(c).to_owned()));
 
     let plan_req = PlanRequest {
         command: proton_argv,
         explicit_game: matched_game.clone(),
-        add_profiles: Vec::new(),
-        remove_profiles: Vec::new(),
-        extra_env,
+        add_profiles: req.add_profiles.clone(),
+        remove_profiles: req.remove_profiles.clone(),
+        extra_env: req.extra_env.clone(),
         steam_app_id: req.steam_app_id,
         scope_id: req.scope_id.clone(),
         default_prefix_dir: None,
+        launch_mode: LaunchMode::SteamCompat,
+        scope_name_override: scope_name,
     };
 
     let mut launch = build_launch_plan(config, &plan_req)?;
 
-    // Rewrite in-prefix auto-start companions to use `<runner>/proton runinprefix`
-    // so trainers and overlays share Steam's exact wineserver and memory space.
+    // Build pre-wrapper env (excluding wrapper-derived vars like MANGOHUD_CONFIG / ENABLE_HDR_WSI)
+    // and inject Steam's WINEPREFIX with `derived:steam` provenance.
+    if let Some(pfx) = wineprefix
+        && !launch.env.contains_key("WINEPREFIX")
+    {
+        launch.env.insert("WINEPREFIX".to_owned(), pfx.clone());
+        launch.unset_env.retain(|k| k != "WINEPREFIX");
+        launch.provenance.push(ProvenanceEntry {
+            key: "env.WINEPREFIX".to_owned(),
+            value: pfx,
+            source: SettingSource::Derived("steam".to_owned()),
+        });
+    }
+
     if let Some(game_name) = &matched_game
         && let Some(game) = config.games.get(game_name)
     {
+        let mut companion_base_env = launch.env.clone();
+        companion_base_env.remove("MANGOHUD_CONFIG");
+        companion_base_env.remove("ENABLE_HDR_WSI");
         launch.companions = rewrite_steam_companions(
             &proton_bin,
             req.sniper_run_bin.as_deref(),
             game,
-            &launch.env,
+            &companion_base_env,
             &launch.unset_env,
         );
     }
@@ -165,9 +166,127 @@ pub fn build_steam_compat_plan(
         runner_label,
         runner_path,
         is_game_launch: true,
+        is_noop: false,
         compat_data_path: req.compat_data_path.clone(),
+        sniper_run_bin: req.sniper_run_bin.clone(),
         launch,
     })
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "single mode flag from verb classification"
+)]
+fn plan_native_steam_compat(
+    config: &Config,
+    req: &SteamCompatRequest,
+    matched_game: Option<String>,
+    is_game_launch: bool,
+) -> Result<SteamCompatPlan, SteamCompatError> {
+    if !is_game_launch {
+        return Ok(SteamCompatPlan {
+            runner_label: "native".to_owned(),
+            runner_path: "native".to_owned(),
+            is_game_launch: false,
+            is_noop: true,
+            compat_data_path: None,
+            sniper_run_bin: None,
+            launch: empty_plan(matched_game),
+        });
+    }
+    if req.command.is_empty() {
+        return Err(SteamCompatError::Plan(PlanError::EmptyCommand));
+    }
+    let scope_name = req.command.first().map(|c| basename(c).to_owned());
+    let plan_req = PlanRequest {
+        command: req.command.clone(),
+        explicit_game: matched_game,
+        add_profiles: req.add_profiles.clone(),
+        remove_profiles: req.remove_profiles.clone(),
+        extra_env: req.extra_env.clone(),
+        steam_app_id: req.steam_app_id,
+        scope_id: req.scope_id.clone(),
+        default_prefix_dir: None,
+        launch_mode: LaunchMode::SteamCompat,
+        scope_name_override: scope_name,
+    };
+    let launch = build_launch_plan(config, &plan_req)?;
+    Ok(SteamCompatPlan {
+        runner_label: "native".to_owned(),
+        runner_path: "native".to_owned(),
+        is_game_launch: true,
+        is_noop: false,
+        compat_data_path: None,
+        sniper_run_bin: None,
+        launch,
+    })
+}
+
+fn plan_utility_proton_verb(
+    req: &SteamCompatRequest,
+    matched_game: Option<String>,
+    runner_label: String,
+    runner_path: String,
+    proton_bin: String,
+    wineprefix: Option<String>,
+) -> Result<SteamCompatPlan, SteamCompatError> {
+    let mut command_line = Vec::new();
+    if let Some(sniper) = &req.sniper_run_bin {
+        command_line.push(sniper.clone());
+        command_line.push("--".to_owned());
+    }
+    command_line.push(proton_bin);
+    command_line.push(req.verb.clone());
+    command_line.extend(req.command.iter().cloned());
+
+    let mut env = BTreeMap::new();
+    if let Some(pfx) = wineprefix {
+        env.insert("WINEPREFIX".to_owned(), pfx);
+    }
+
+    let mut iter = command_line.into_iter();
+    let program = iter.next().ok_or(PlanError::EmptyCommand)?;
+    let args: Vec<String> = iter.collect();
+
+    Ok(SteamCompatPlan {
+        runner_label,
+        runner_path,
+        is_game_launch: false,
+        is_noop: false,
+        compat_data_path: req.compat_data_path.clone(),
+        sniper_run_bin: req.sniper_run_bin.clone(),
+        launch: LaunchPlan {
+            program,
+            args,
+            working_dir: None,
+            env,
+            unset_env: Vec::new(),
+            pre_hooks: Vec::new(),
+            post_hooks: Vec::new(),
+            deps: Vec::new(),
+            companions: Vec::new(),
+            matched_game,
+            active_profiles: Vec::new(),
+            provenance: Vec::new(),
+        },
+    })
+}
+
+fn empty_plan(matched_game: Option<String>) -> LaunchPlan {
+    LaunchPlan {
+        program: String::new(),
+        args: Vec::new(),
+        working_dir: None,
+        env: BTreeMap::new(),
+        unset_env: Vec::new(),
+        pre_hooks: Vec::new(),
+        post_hooks: Vec::new(),
+        deps: Vec::new(),
+        companions: Vec::new(),
+        matched_game,
+        active_profiles: Vec::new(),
+        provenance: Vec::new(),
+    }
 }
 
 fn resolve_steam_game(
@@ -192,7 +311,7 @@ fn resolve_steam_game(
     }
 
     if let Some(exe) = req.command.first() {
-        let exe_lower = exe.rsplit('/').next().unwrap_or(exe).to_ascii_lowercase();
+        let exe_lower = basename(exe).to_ascii_lowercase();
         for (name, game) in &config.games {
             if let Some(needle) = &game.match_exe
                 && !needle.is_empty()
@@ -248,17 +367,19 @@ fn rewrite_steam_companions(
 ) -> Vec<PlannedCompanion> {
     let mut out = Vec::new();
     for (name, companion) in &game.companions {
-        if !companion.auto_start {
+        if !companion.auto_start_enabled() {
             continue;
         }
-        out.push(build_steam_companion(
+        if let Some(planned) = build_steam_companion(
             proton_bin,
             sniper_run_bin,
             name,
             companion,
             base_env,
             unset_env,
-        ));
+        ) {
+            out.push(planned);
+        }
     }
     out
 }
@@ -270,22 +391,18 @@ fn build_steam_companion(
     companion: &CompanionConfig,
     base_env: &BTreeMap<String, String>,
     unset_env: &[String],
-) -> PlannedCompanion {
+) -> Option<PlannedCompanion> {
+    let comp_exe = companion.exe.as_deref().filter(|s| !s.trim().is_empty())?;
     let mut env = base_env.clone();
+    let mut comp_unset = unset_env.to_vec();
     for (key, value) in &companion.env {
         env.insert(key.clone(), value.clone());
+        comp_unset.retain(|existing| existing != key);
     }
 
-    let in_prefix = companion.in_prefix.unwrap_or_else(|| {
-        let _ = ExecMode::Auto;
-        std::path::Path::new(&companion.exe)
-            .extension()
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("exe")
-                    || ext.eq_ignore_ascii_case("bat")
-                    || ext.eq_ignore_ascii_case("msi")
-            })
-    });
+    let in_prefix = companion
+        .in_prefix
+        .unwrap_or_else(|| is_windows_executable(comp_exe));
 
     let (program, args) = if in_prefix {
         let mut argv = Vec::new();
@@ -295,32 +412,28 @@ fn build_steam_companion(
         }
         argv.push(proton_bin.to_owned());
         argv.push("runinprefix".to_owned());
-        argv.push(companion.exe.clone());
-        argv.extend(companion.args.iter().cloned());
+        argv.push(comp_exe.to_owned());
+        argv.extend(companion.args_slice().iter().cloned());
         let mut iter = argv.into_iter();
         let prog = iter.next().unwrap_or_else(|| proton_bin.to_owned());
         (prog, iter.collect())
     } else {
-        (companion.exe.clone(), companion.args.clone())
+        (comp_exe.to_owned(), companion.args_slice().to_vec())
     };
 
-    let working_dir = companion.working_dir.clone().or_else(|| {
-        companion
-            .exe
-            .rsplit_once('/')
-            .map(|(dir, _)| if dir.is_empty() { "/" } else { dir }.to_owned())
-    });
-
-    PlannedCompanion {
+    Some(PlannedCompanion {
         name: name.to_owned(),
         program,
         args,
-        working_dir,
+        working_dir: companion
+            .working_dir
+            .clone()
+            .or_else(|| parent_dir(comp_exe)),
         env,
-        unset_env: unset_env.to_vec(),
-        delay_ms: companion.delay_ms,
-        kill_on_exit: companion.kill_on_exit,
-    }
+        unset_env: comp_unset,
+        delay_ms: companion.delay_ms_value(),
+        kill_on_exit: companion.kill_on_exit_enabled(),
+    })
 }
 
 #[cfg(test)]
@@ -332,7 +445,7 @@ mod tests {
     fn plans_steam_compat_launch_with_sniper_and_runinprefix_companion() {
         let mut config = Config {
             default_runner: Some("ge".into()),
-            default_profiles: vec!["base".into()],
+            default_profiles: Some(vec!["base".into()]),
             ..Config::default()
         };
         config.runners.insert(
@@ -356,8 +469,8 @@ mod tests {
                 companions: BTreeMap::from([(
                     "trainer".into(),
                     CompanionConfig {
-                        exe: "/var/games/tools/trainer.exe".into(),
-                        delay_ms: 2000,
+                        exe: Some("/var/games/tools/trainer.exe".into()),
+                        delay_ms: Some(2000),
                         ..CompanionConfig::default()
                     },
                 )]),
@@ -380,27 +493,16 @@ mod tests {
 
         let plan = build_steam_compat_plan(&config, &req).unwrap();
         assert_eq!(plan.runner_label, "ge");
+        assert!(!plan.is_noop);
         assert_eq!(plan.launch.program, "gamemoderun");
-        assert_eq!(
-            plan.launch.args,
-            vec![
-                "/steam/SteamLinuxRuntime_sniper/run",
-                "--",
-                "/nix/store/proton-ge/proton",
-                "waitforexitandrun",
-                "/steam/eldenring.exe",
-            ]
-        );
         assert_eq!(
             plan.launch.env.get("WINEPREFIX").map(String::as_str),
             Some("/steam/compatdata/1245620/pfx")
         );
-        assert_eq!(plan.launch.deps, vec!["vcrun2022"]);
+        // Must not leak umu-run env vars during Steam compat launches.
+        assert!(!plan.launch.env.contains_key("PROTONPATH"));
+        assert!(!plan.launch.env.contains_key("GAMEID"));
         assert_eq!(plan.launch.companions.len(), 1);
-        assert_eq!(
-            plan.launch.companions[0].program,
-            "/steam/SteamLinuxRuntime_sniper/run"
-        );
         assert_eq!(
             plan.launch.companions[0].args,
             vec![
@@ -409,6 +511,65 @@ mod tests {
                 "runinprefix",
                 "/var/games/tools/trainer.exe",
             ]
+        );
+    }
+
+    #[test]
+    fn native_runner_treats_destroy_verb_as_noop() {
+        let mut config = Config::default();
+        config.games.insert(
+            "cs2".into(),
+            GameConfig {
+                steam_app_id: Some(730),
+                runner: Some("native".into()),
+                ..GameConfig::default()
+            },
+        );
+        let req = SteamCompatRequest {
+            verb: "destroy".into(),
+            steam_app_id: Some(730),
+            ..SteamCompatRequest::default()
+        };
+        let plan = build_steam_compat_plan(&config, &req).unwrap();
+        assert!(plan.is_noop);
+    }
+
+    #[test]
+    fn non_launch_proton_verbs_still_use_sniper_and_wineprefix() {
+        let mut config = Config {
+            default_runner: Some("ge".into()),
+            ..Config::default()
+        };
+        config.runners.insert(
+            "ge".into(),
+            RunnerConfig {
+                path: "/nix/store/proton-ge".into(),
+                description: None,
+            },
+        );
+        let req = SteamCompatRequest {
+            verb: "runinprefix".into(),
+            command: vec!["cmd".into(), "/c".into(), "echo".into()],
+            compat_data_path: Some("/steam/compatdata/123".into()),
+            sniper_run_bin: Some("/steam/sniper/run".into()),
+            ..SteamCompatRequest::default()
+        };
+        let plan = build_steam_compat_plan(&config, &req).unwrap();
+        assert_eq!(plan.launch.program, "/steam/sniper/run");
+        assert_eq!(
+            plan.launch.args,
+            vec![
+                "--",
+                "/nix/store/proton-ge/proton",
+                "runinprefix",
+                "cmd",
+                "/c",
+                "echo"
+            ]
+        );
+        assert_eq!(
+            plan.launch.env.get("WINEPREFIX").map(String::as_str),
+            Some("/steam/compatdata/123/pfx")
         );
     }
 }

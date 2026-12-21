@@ -3,27 +3,40 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use rigg_core::LaunchPlan;
+use rigg_core::SteamCompatPlan;
 
 use crate::EngineError;
-use crate::deps::install_winetricks_deps;
+use crate::deps::{WinetricksRuntime, install_winetricks_deps, write_atomic};
+use crate::exec::status_to_code;
 
 /// Marker file inside `STEAM_COMPAT_DATA_PATH` recording winetricks verbs already installed by `rigg`.
 const DEPS_MARKER_FILE: &str = ".rigg-deps";
 
-/// Locates `SteamLinuxRuntime_sniper/run` in the Steam client installation, if present.
+/// Locates `SteamLinuxRuntime_sniper/run` across Steam roots and `libraryfolders.vdf`.
+///
+/// Returns `None` if already inside a `pressure-vessel` container.
 pub fn discover_sniper_run() -> Option<String> {
-    if let Some(explicit) = env::var_os("RIGG_SNIPER_RUN") {
+    if env::var_os("PRESSURE_VESSEL_RUNTIME").is_some() {
+        return None;
+    }
+
+    if let Some(explicit) = env::var_os("RIGG_SNIPER_RUN").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Some(path.to_string_lossy().into_owned());
-        }
+        return if path.is_file() {
+            path.to_str().map(ToOwned::to_owned)
+        } else {
+            None
+        };
     }
 
     let mut steam_roots = Vec::new();
-    if let Some(client_root) = env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH") {
+    if let Some(client_root) =
+        env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH").filter(|v| !v.is_empty())
+    {
         steam_roots.push(PathBuf::from(client_root));
     }
     if let Some(data_dir) = dirs::data_local_dir() {
@@ -33,39 +46,61 @@ pub fn discover_sniper_run() -> Option<String> {
         steam_roots.push(home.join(".steam").join("root"));
     }
 
+    let mut libraries = Vec::new();
     for root in steam_roots {
-        let candidate = root
+        libraries.push(root.clone());
+        let vdf_path = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(contents) = fs::read_to_string(&vdf_path) {
+            for lib_path in parse_library_folders(&contents) {
+                libraries.push(PathBuf::from(lib_path));
+            }
+        }
+    }
+
+    for lib in libraries {
+        let candidate = lib
             .join("steamapps")
             .join("common")
             .join("SteamLinuxRuntime_sniper")
             .join("run");
         if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
+            return candidate.to_str().map(ToOwned::to_owned);
         }
     }
 
     None
 }
 
-/// Installs any `plan.deps` verbs not yet recorded in `<compat_data_path>/.rigg-deps`.
+/// Initializes a Steam Proton prefix if needed, then installs any `plan.launch.deps` verbs
+/// not yet recorded in `<compat_data_path>/.rigg-deps`.
 ///
 /// Returns the list of newly installed verbs (empty when already up to date).
 ///
 /// # Errors
 ///
-/// Returns [`EngineError`] if `winetricks` fails or the marker file cannot be written.
+/// Returns [`EngineError`] if prefix init, `winetricks`, or marker file I/O fails.
 pub fn sync_missing_prefix_deps(
     winetricks_bin: &str,
     compat_data_path: &Path,
-    plan: &LaunchPlan,
+    plan: &SteamCompatPlan,
 ) -> Result<Vec<String>, EngineError> {
-    if plan.deps.is_empty() {
+    if plan.launch.deps.is_empty() {
         return Ok(Vec::new());
     }
 
     let marker_path = compat_data_path.join(DEPS_MARKER_FILE);
-    let mut installed: BTreeSet<String> = fs::read_to_string(&marker_path)
-        .unwrap_or_default()
+    let marker_text = match fs::read_to_string(&marker_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+        Err(source) => {
+            return Err(EngineError::ReadConfig {
+                path: marker_path,
+                source,
+            });
+        }
+    };
+
+    let mut installed: BTreeSet<String> = marker_text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -73,6 +108,7 @@ pub fn sync_missing_prefix_deps(
         .collect();
 
     let missing: Vec<String> = plan
+        .launch
         .deps
         .iter()
         .filter(|verb| !installed.contains(verb.as_str()))
@@ -83,7 +119,15 @@ pub fn sync_missing_prefix_deps(
         return Ok(Vec::new());
     }
 
-    let code = install_winetricks_deps(winetricks_bin, plan, &missing)?;
+    ensure_proton_prefix_initialized(compat_data_path, plan)?;
+
+    let runtime = WinetricksRuntime::ProtonSniper {
+        sniper_run_bin: plan.sniper_run_bin.clone(),
+        runner_path: plan.runner_path.clone(),
+        winetricks_bin: winetricks_bin.to_owned(),
+    };
+
+    let code = install_winetricks_deps(&runtime, &plan.launch, &missing)?;
     if code != 0 {
         return Err(EngineError::ToolFailed {
             tool: winetricks_bin.to_owned(),
@@ -95,18 +139,92 @@ pub fn sync_missing_prefix_deps(
         installed.insert(verb.clone());
     }
 
-    if let Some(parent) = marker_path.parent() {
-        fs::create_dir_all(parent).map_err(|source| EngineError::WriteConfig {
-            path: marker_path.clone(),
-            source,
-        })?;
-    }
     let mut contents: Vec<String> = installed.into_iter().collect();
     contents.push(String::new());
-    fs::write(&marker_path, contents.join("\n")).map_err(|source| EngineError::WriteConfig {
-        path: marker_path,
-        source,
-    })?;
+    write_atomic(&marker_path, contents.join("\n").as_bytes())?;
 
     Ok(missing)
+}
+
+fn ensure_proton_prefix_initialized(
+    compat_data_path: &Path,
+    plan: &SteamCompatPlan,
+) -> Result<(), EngineError> {
+    let pfx_dir = compat_data_path.join("pfx");
+    let version_file = compat_data_path.join("version");
+    if pfx_dir.is_dir() && version_file.is_file() {
+        return Ok(());
+    }
+
+    let proton_bin = format!("{}/proton", plan.runner_path.trim_end_matches('/'));
+    let (program, mut cmd) = if let Some(sniper) = &plan.sniper_run_bin {
+        let mut c = Command::new(sniper);
+        c.args(["--", &proton_bin, "runinprefix", "cmd", "/c", "exit"]);
+        (sniper.clone(), c)
+    } else {
+        let mut c = Command::new(&proton_bin);
+        c.args(["runinprefix", "cmd", "/c", "exit"]);
+        (proton_bin, c)
+    };
+
+    for key in &plan.launch.unset_env {
+        cmd.env_remove(key);
+    }
+    cmd.envs(&plan.launch.env);
+
+    let status = cmd.status().map_err(|source| EngineError::SpawnFailed {
+        program: program.clone(),
+        source,
+        post_hook_errors: Vec::new(),
+    })?;
+    if !status.success() {
+        return Err(EngineError::ToolFailed {
+            tool: program,
+            detail: format!("prefix init exited with code {}", status_to_code(status)),
+        });
+    }
+    Ok(())
+}
+
+fn parse_library_folders(vdf: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in vdf.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("\"path\"") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if let Some(stripped) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            && !stripped.is_empty()
+        {
+            paths.push(stripped.replace("\\\\", "\\"));
+        }
+    }
+    paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_paths_from_libraryfolders_vdf() {
+        let vdf = r#"
+        "libraryfolders"
+        {
+            "0"
+            {
+                "path"		"/home/user/.local/share/Steam"
+            }
+            "1"
+            {
+                "path"		"/var/games/SteamLibrary"
+            }
+        }
+        "#;
+        assert_eq!(
+            parse_library_folders(vdf),
+            vec!["/home/user/.local/share/Steam", "/var/games/SteamLibrary"]
+        );
+    }
 }

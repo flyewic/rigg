@@ -72,18 +72,14 @@ fn manifest_inherits_workspace_lints(path: &Path) -> bool {
     let Ok(contents) = fs::read_to_string(path) else {
         return false;
     };
-    let mut in_lints = false;
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_lints = trimmed == "[lints]";
-            continue;
-        }
-        if in_lints && trimmed == "workspace = true" {
-            return true;
-        }
-    }
-    false
+    let Ok(parsed) = toml::from_str::<toml::Table>(&contents) else {
+        return false;
+    };
+    parsed
+        .get("lints")
+        .and_then(|lints| lints.get("workspace"))
+        .and_then(toml::Value::as_bool)
+        == Some(true)
 }
 
 fn allowed_edges() -> BTreeMap<&'static str, Vec<&'static str>> {

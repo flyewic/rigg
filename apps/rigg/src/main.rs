@@ -12,14 +12,15 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use rigg_core::{
-    CURATED_DEPS, ExecMode, LaunchPlan, PlanRequest, SteamCompatRequest, build_exec_plan,
-    build_launch_plan, build_steam_compat_plan, export_config_nix, export_game_nix,
-    validate_config,
+    CURATED_DEPS, ExecMode, LaunchMode, LaunchPlan, PlanRequest, SteamCompatRequest,
+    ValidationMode, build_exec_plan, build_launch_plan, build_steam_compat_plan, export_config_nix,
+    export_game_nix, validate_config_with_mode,
 };
 use rigg_engine::{
-    ConfigPaths, DepsMutation, default_prefix_dir, discover_sniper_run, execute_plan,
-    install_winetricks_deps, list_active_scopes, load_config, load_file, mutate_overrides_deps,
-    pick_deps_with_fzf, pick_game_with_fzf, spawn_shell, stop_scope, sync_missing_prefix_deps,
+    ConfigPaths, DepsMutation, EngineError, WinetricksRuntime, default_prefix_dir,
+    discover_sniper_run, execute_plan, install_winetricks_deps, list_active_scopes, load_config,
+    load_file, mutate_overrides_deps, pick_deps_with_fzf, pick_game_with_fzf, spawn_shell,
+    stop_scope, sync_missing_prefix_deps,
 };
 
 use crate::cli::{Command, DepsCommand, LaunchArgs, USAGE, parse_args};
@@ -47,7 +48,7 @@ fn main() -> ExitCode {
             print!("{}", completions::script(shell));
             ExitCode::SUCCESS
         }
-        Command::Validate { path } => run_validate(path.as_deref()),
+        Command::Validate { path, mode } => run_validate(path.as_deref(), mode),
         Command::Profiles => run_profiles(),
         Command::Runners => run_runners(),
         Command::Games => run_games(),
@@ -78,7 +79,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_validate(path: Option<&Path>) -> ExitCode {
+fn run_validate(path: Option<&Path>, mode: ValidationMode) -> ExitCode {
     let (config, label) = if let Some(file) = path {
         match load_file(file) {
             Ok(cfg) => (cfg, file.display().to_string()),
@@ -109,7 +110,7 @@ fn run_validate(path: Option<&Path>) -> ExitCode {
         }
     };
 
-    match validate_config(&config) {
+    match validate_config_with_mode(&config, mode) {
         Ok(()) => {
             println!("ok: {label}");
             ExitCode::SUCCESS
@@ -138,9 +139,9 @@ fn run_profiles() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let defaults = loaded.config.default_profiles_slice();
     for name in loaded.config.profiles.keys() {
-        let is_default = loaded.config.default_profiles.contains(name);
-        if is_default {
+        if defaults.contains(name) {
             println!("{name} (default)");
         } else {
             println!("{name}");
@@ -217,8 +218,6 @@ fn run_shell(game: &str, mut launch: LaunchArgs) -> ExitCode {
 
     let shell_command = std::mem::take(&mut launch.command);
     launch.explicit_game = Some(game.to_owned());
-    // Provide a placeholder command when a Steam-only game has no `exe` configured,
-    // so `rigg shell <game>` still resolves all env vars, profiles, and prefix settings.
     let has_exe = loaded
         .config
         .games
@@ -240,7 +239,7 @@ fn run_shell(game: &str, mut launch: LaunchArgs) -> ExitCode {
     match spawn_shell(&plan, &shell_command) {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(err) => {
-            eprintln!("rigg: {err}");
+            report_engine_error(&err);
             ExitCode::FAILURE
         }
     }
@@ -273,7 +272,7 @@ fn run_exec(
     match execute_plan(&plan) {
         Ok(outcome) => ExitCode::from(u8::try_from(outcome.exit_code).unwrap_or(1)),
         Err(err) => {
-            eprintln!("rigg: {err}");
+            report_engine_error(&err);
             ExitCode::FAILURE
         }
     }
@@ -315,6 +314,18 @@ fn resolve_game_plan_for_env(
         launch.command.push("sh".to_owned());
     }
     build_launch_plan(config, &to_plan_request(launch))
+}
+
+fn winetricks_runtime_for_plan(config: &rigg_core::Config, plan: &LaunchPlan) -> WinetricksRuntime {
+    if plan.env.contains_key("PROTONPATH") {
+        WinetricksRuntime::Umu {
+            umu_run_bin: config.tools.umu_run_bin().to_owned(),
+        }
+    } else {
+        WinetricksRuntime::Plain {
+            winetricks_bin: config.tools.winetricks_bin().to_owned(),
+        }
+    }
 }
 
 fn run_deps_list(game: &str) -> ExitCode {
@@ -366,16 +377,16 @@ fn run_deps_sync(game: &str) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let winetricks = loaded.config.tools.winetricks_bin();
+    let runtime = winetricks_runtime_for_plan(&loaded.config, &plan);
     println!(
-        "installing {} dep(s) for `{game}` via {winetricks}: {}",
+        "installing {} dep(s) for `{game}`: {}",
         plan.deps.len(),
         plan.deps.join(", ")
     );
-    match install_winetricks_deps(winetricks, &plan, &plan.deps) {
+    match install_winetricks_deps(&runtime, &plan, &plan.deps) {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(err) => {
-            eprintln!("rigg: {err}");
+            report_engine_error(&err);
             ExitCode::FAILURE
         }
     }
@@ -391,6 +402,28 @@ fn run_deps_add(game: &str, verbs: &[String], install: bool) -> ExitCode {
         eprintln!("rigg: could not determine overrides.toml path");
         return ExitCode::FAILURE;
     };
+
+    // Validate the game and WINEPREFIX before mutating overrides.toml when `--install` is requested.
+    if install {
+        let loaded = match load_config(&paths) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                eprintln!("rigg: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let plan = match resolve_game_plan_for_env(&loaded.config, game) {
+            Ok(plan) => plan,
+            Err(err) => {
+                eprintln!("rigg: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if !plan.env.contains_key("WINEPREFIX") {
+            eprintln!("rigg: {}", EngineError::MissingWinePrefix);
+            return ExitCode::FAILURE;
+        }
+    }
 
     let added = match mutate_overrides_deps(overrides_path, game, verbs, DepsMutation::Add) {
         Ok(added) => added,
@@ -425,11 +458,11 @@ fn run_deps_add(game: &str, verbs: &[String], install: bool) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let winetricks = loaded.config.tools.winetricks_bin();
-        match install_winetricks_deps(winetricks, &plan, verbs) {
+        let runtime = winetricks_runtime_for_plan(&loaded.config, &plan);
+        match install_winetricks_deps(&runtime, &plan, verbs) {
             Ok(code) => return ExitCode::from(u8::try_from(code).unwrap_or(1)),
             Err(err) => {
-                eprintln!("rigg: {err}");
+                report_engine_error(&err);
                 return ExitCode::FAILURE;
             }
         }
@@ -531,11 +564,6 @@ fn run_export_nix(game: Option<&str>, file: Option<&Path>) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    if !target_path.exists() {
-        eprintln!("rigg: no overrides file found at {}", target_path.display());
-        return ExitCode::FAILURE;
-    }
-
     let config = match load_file(&target_path) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -601,8 +629,13 @@ fn run_steam_compat(verb: &str, command: &[String]) -> ExitCode {
         verb: verb.to_owned(),
         command: command.to_vec(),
         explicit_game: None,
+        add_profiles: Vec::new(),
+        remove_profiles: Vec::new(),
+        extra_env: std::collections::BTreeMap::new(),
         steam_app_id: current_steam_app_id(),
-        compat_data_path: env::var("STEAM_COMPAT_DATA_PATH").ok(),
+        compat_data_path: env::var("STEAM_COMPAT_DATA_PATH")
+            .ok()
+            .filter(|s| !s.is_empty()),
         sniper_run_bin: discover_sniper_run(),
         scope_id: Some(std::process::id().to_string()),
     };
@@ -615,12 +648,15 @@ fn run_steam_compat(verb: &str, command: &[String]) -> ExitCode {
         }
     };
 
+    if plan.is_noop {
+        return ExitCode::SUCCESS;
+    }
+
     if plan.is_game_launch
         && let Some(compat_data) = &plan.compat_data_path
     {
         let winetricks = loaded.config.tools.winetricks_bin();
-        if let Err(err) = sync_missing_prefix_deps(winetricks, Path::new(compat_data), &plan.launch)
-        {
+        if let Err(err) = sync_missing_prefix_deps(winetricks, Path::new(compat_data), &plan) {
             eprintln!("rigg: warning: dep auto-sync failed: {err}");
         }
     }
@@ -636,7 +672,7 @@ fn run_steam_compat(verb: &str, command: &[String]) -> ExitCode {
             ExitCode::from(u8::try_from(outcome.exit_code).unwrap_or(1))
         }
         Err(err) => {
-            eprintln!("rigg: {err}");
+            report_engine_error(&err);
             ExitCode::FAILURE
         }
     }
@@ -659,8 +695,13 @@ fn run_explain_steam_compat(mut launch: LaunchArgs) -> ExitCode {
         verb: "waitforexitandrun".to_owned(),
         command: launch.command,
         explicit_game: launch.explicit_game,
+        add_profiles: launch.add_profiles,
+        remove_profiles: launch.remove_profiles,
+        extra_env: launch.extra_env,
         steam_app_id: current_steam_app_id(),
-        compat_data_path: env::var("STEAM_COMPAT_DATA_PATH").ok(),
+        compat_data_path: env::var("STEAM_COMPAT_DATA_PATH")
+            .ok()
+            .filter(|s| !s.is_empty()),
         sniper_run_bin: discover_sniper_run(),
         scope_id: Some(std::process::id().to_string()),
     };
@@ -680,17 +721,17 @@ fn run_explain_steam_compat(mut launch: LaunchArgs) -> ExitCode {
 }
 
 fn current_steam_app_id() -> Option<u64> {
-    env::var("SteamAppId")
-        .or_else(|_| env::var("STEAM_COMPAT_APP_ID"))
+    parse_nonzero_env_u64("SteamAppId").or_else(|| parse_nonzero_env_u64("STEAM_COMPAT_APP_ID"))
+}
+
+fn parse_nonzero_env_u64(key: &str) -> Option<u64> {
+    env::var(key)
         .ok()
-        .and_then(|val| val.parse::<u64>().ok())
+        .and_then(|val| val.trim().parse::<u64>().ok())
+        .filter(|id| *id > 0)
 }
 
 fn run_explain(mut launch: LaunchArgs) -> ExitCode {
-    if launch.command.is_empty() && launch.explicit_game.is_none() {
-        launch.command.push("<command>".to_owned());
-    }
-
     let loaded = match load_config(&ConfigPaths::discover()) {
         Ok(loaded) => loaded,
         Err(err) => {
@@ -698,6 +739,20 @@ fn run_explain(mut launch: LaunchArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if launch.command.is_empty() {
+        let needs_placeholder = match &launch.explicit_game {
+            None => true,
+            Some(game) => loaded
+                .config
+                .games
+                .get(game)
+                .is_some_and(|g| g.exe.is_none()),
+        };
+        if needs_placeholder {
+            launch.command.push("<command>".to_owned());
+        }
+    }
 
     let req = to_plan_request(launch);
     let plan = match build_launch_plan(&loaded.config, &req) {
@@ -742,8 +797,20 @@ fn run_launch(launch: LaunchArgs) -> ExitCode {
             ExitCode::from(code)
         }
         Err(err) => {
-            eprintln!("rigg: {err}");
+            report_engine_error(&err);
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn report_engine_error(err: &EngineError) {
+    eprintln!("rigg: {err}");
+    if let EngineError::SpawnFailed {
+        post_hook_errors, ..
+    } = err
+    {
+        for hook_err in post_hook_errors {
+            eprintln!("rigg: {hook_err}");
         }
     }
 }
@@ -758,6 +825,12 @@ fn to_plan_request(launch: LaunchArgs) -> PlanRequest {
         steam_app_id: current_steam_app_id(),
         scope_id: Some(std::process::id().to_string()),
         default_prefix_dir: default_prefix_dir(),
+        launch_mode: if launch.saw_separator {
+            LaunchMode::ExplicitCommand
+        } else {
+            LaunchMode::Standard
+        },
+        scope_name_override: None,
     }
 }
 
@@ -846,13 +919,40 @@ fn print_explain(loaded_files: &[std::path::PathBuf], plan: &LaunchPlan) {
 }
 
 fn shell_quote(arg: &str) -> String {
-    if !arg.is_empty()
+    let safe_bare = !arg.is_empty()
+        && !arg.starts_with('=')
         && arg.bytes().all(|b| {
             b.is_ascii_alphanumeric()
                 || matches!(b, b'/' | b'.' | b'-' | b'_' | b'=' | b':' | b'+' | b'@')
-        })
-    {
+        });
+    if safe_bare {
         return arg.to_owned();
+    }
+    if arg.bytes().any(|b| b.is_ascii_control()) {
+        let mut out = String::from("$'");
+        for ch in arg.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_ascii_control() => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let byte = u8::try_from(u32::from(c)).unwrap_or(0);
+                    out.push_str("\\x");
+                    out.push(char::from(
+                        HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0'),
+                    ));
+                    out.push(char::from(
+                        HEX.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0'),
+                    ));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
     }
     let escaped = arg.replace('\'', "'\\''");
     format!("'{escaped}'")

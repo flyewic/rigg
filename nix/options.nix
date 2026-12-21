@@ -12,17 +12,17 @@ let
         description = "Enable or disable gamescope wrapping.";
       };
       width = mkOption {
-        type = types.nullOr types.ints.unsigned;
+        type = types.nullOr types.ints.u32;
         default = null;
         description = "Output width (-W). Falls back to display.width.";
       };
       height = mkOption {
-        type = types.nullOr types.ints.unsigned;
+        type = types.nullOr types.ints.u32;
         default = null;
         description = "Output height (-H). Falls back to display.height.";
       };
       refresh = mkOption {
-        type = types.nullOr types.ints.unsigned;
+        type = types.nullOr types.ints.u32;
         default = null;
         description = "Output refresh rate (-r). Falls back to display.refresh.";
       };
@@ -100,38 +100,39 @@ let
   companionSubmodule = types.submodule {
     options = {
       exe = mkOption {
-        type = types.str;
+        type = types.nullOr types.str;
+        default = null;
         description = "Executable path (Windows .exe or native Linux binary).";
       };
       args = mkOption {
-        type = types.listOf types.str;
-        default = [ ];
+        type = types.nullOr (types.listOf types.str);
+        default = null;
         description = "Arguments passed to the companion executable.";
       };
       workingDir = mkOption {
         type = types.nullOr types.str;
         default = null;
-        description = "Optional working directory (defaults to exe's parent directory).";
+        description = "Optional working directory (defaults to exe's parent directory when absolute).";
       };
       autoStart = mkOption {
-        type = types.bool;
-        default = true;
-        description = "Launch automatically alongside the main game (false for on-demand tools like MO2).";
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Launch automatically alongside the main game (defaults to true).";
       };
       inPrefix = mkOption {
         type = types.nullOr types.bool;
         default = null;
-        description = "Run inside the game's Wine/Proton prefix via umu-run (null = auto-detect).";
+        description = "Run inside the game's Wine/Proton prefix via umu-run/proton (null = auto-detect).";
       };
       delayMs = mkOption {
-        type = types.ints.unsigned;
-        default = 0;
+        type = types.nullOr types.ints.unsigned;
+        default = null;
         description = "Delay in milliseconds after the main game starts before launching.";
       };
       killOnExit = mkOption {
-        type = types.bool;
-        default = true;
-        description = "Terminate the companion when the main game exits.";
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Terminate the companion process group when the main game exits (defaults to true).";
       };
       env = mkOption {
         type = types.attrsOf types.str;
@@ -155,8 +156,14 @@ let
   runnerSubmodule = types.submodule {
     options = {
       package = mkOption {
-        type = types.package;
+        type = types.nullOr types.package;
+        default = null;
         description = "Compatibility tool package (e.g. pkgs.proton-ge-bin).";
+      };
+      path = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Explicit filesystem path to a runner directory (alternative to `package`).";
       };
       description = mkOption {
         type = types.nullOr types.str;
@@ -200,23 +207,33 @@ let
       post_hooks = prof.postHooks;
     };
 
-  runnerPath = pkg: if pkg ? steamcompattool then "${pkg.steamcompattool}" else "${pkg}";
+  runnerPath =
+    runner:
+    if runner.path != null then
+      runner.path
+    else if runner.package != null then
+      if runner.package ? steamcompattool then
+        "${runner.package.steamcompattool}"
+      else
+        "${runner.package}"
+    else
+      "";
 in
 {
   commonOptions = {
     display = {
       width = mkOption {
-        type = types.nullOr types.ints.unsigned;
+        type = types.nullOr types.ints.u32;
         default = null;
         description = "Host primary display width in pixels.";
       };
       height = mkOption {
-        type = types.nullOr types.ints.unsigned;
+        type = types.nullOr types.ints.u32;
         default = null;
         description = "Host primary display height in pixels.";
       };
       refresh = mkOption {
-        type = types.nullOr types.ints.unsigned;
+        type = types.nullOr types.ints.u32;
         default = null;
         description = "Host primary display refresh rate in Hz.";
       };
@@ -228,21 +245,21 @@ in
     };
 
     defaultProfiles = mkOption {
-      type = types.listOf types.str;
-      default = [ ];
-      description = "Profiles enabled automatically on this host.";
+      type = types.nullOr (types.listOf types.str);
+      default = null;
+      description = "Profiles enabled automatically on this host (`[]` clears lower layers).";
     };
 
     defaultRunner = mkOption {
       type = types.nullOr types.str;
       default = null;
-      description = "Default runner name from `runners` (or absolute path) used by `rigg steam-compat`.";
+      description = "Default runner name from `runners` (or absolute path, or `\"native\"`) used by `rigg steam-compat`.";
     };
 
     runners = mkOption {
       type = types.attrsOf runnerSubmodule;
       default = { };
-      description = "Registered Proton/Wine compatibility tool packages.";
+      description = "Registered Proton/Wine compatibility tool packages or paths.";
     };
 
     profiles = mkOption {
@@ -271,8 +288,8 @@ in
               description = "Direct-mode executable path launched via `rigg <game>`.";
             };
             args = mkOption {
-              type = types.listOf types.str;
-              default = [ ];
+              type = types.nullOr (types.listOf types.str);
+              default = null;
               description = "Default arguments passed to `exe` in direct mode.";
             };
             workingDir = mkOption {
@@ -283,12 +300,12 @@ in
             runner = mkOption {
               type = types.nullOr types.str;
               default = null;
-              description = "Named runner from `runners` (or absolute path) used with `umu-run`.";
+              description = "Named runner from `runners`, `\"native\"`, or absolute path.";
             };
             prefix = mkOption {
               type = types.nullOr types.str;
               default = null;
-              description = "Explicit WINEPREFIX directory for `umu-run`.";
+              description = "Explicit WINEPREFIX directory for `umu-run` / `winetricks`.";
             };
             umuId = mkOption {
               type = types.nullOr types.str;
@@ -296,8 +313,8 @@ in
               description = "GAMEID passed to `umu-run` for umu-protonfixes (e.g. `umu-1245620`).";
             };
             profiles = mkOption {
-              type = types.listOf types.str;
-              default = [ ];
+              type = types.nullOr (types.listOf types.str);
+              default = null;
               description = "Named profiles enabled for this game.";
             };
             companions = mkOption {
@@ -322,9 +339,10 @@ in
       name,
       cfg,
       tools ? { },
+      partial ? false,
     }:
     let
-      raw = {
+      raw = dropNulls {
         version = 1;
         tools = dropNulls tools;
         display = dropNulls {
@@ -340,7 +358,7 @@ in
         runners = lib.mapAttrs (
           _: r:
           dropNulls {
-            path = runnerPath r.package;
+            path = runnerPath r;
             inherit (r) description;
           }
         ) cfg.runners;
@@ -365,9 +383,10 @@ in
         ) cfg.games;
       };
       jsonFile = pkgs.writeText "${name}.json" (builtins.toJSON raw);
+      validateArgs = lib.optionalString partial "--partial ";
     in
     pkgs.runCommand "${name}-validated.json" { } ''
-      ${lib.getExe riggPkg} validate ${jsonFile}
+      ${lib.getExe riggPkg} validate ${validateArgs}${jsonFile}
       cp ${jsonFile} $out
     '';
 }

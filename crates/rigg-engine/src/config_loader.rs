@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use rigg_core::Config;
@@ -25,10 +26,9 @@ pub struct ConfigPaths {
 impl ConfigPaths {
     /// Discovers standard config paths from environment variables and XDG directories.
     pub fn discover() -> Self {
-        let system_nix = env::var_os("RIGG_SYSTEM_CONFIG")
-            .map_or_else(|| PathBuf::from(DEFAULT_SYSTEM_CONFIG), PathBuf::from);
-        let config_dir = env::var_os("RIGG_CONFIG_DIR")
-            .map(PathBuf::from)
+        let system_nix = non_empty_env_path("RIGG_SYSTEM_CONFIG")
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SYSTEM_CONFIG));
+        let config_dir = non_empty_env_path("RIGG_CONFIG_DIR")
             .or_else(|| dirs::config_dir().map(|dir| dir.join("rigg")));
 
         let user_nix = config_dir.as_ref().map(|dir| dir.join("nix.json"));
@@ -53,19 +53,18 @@ pub struct LoadedConfig {
 
 /// Returns the default base directory for `WINEPREFIX` paths (`$XDG_DATA_HOME/rigg/prefixes`).
 pub fn default_prefix_dir() -> Option<String> {
-    let dir = env::var_os("RIGG_PREFIX_DIR")
-        .map(PathBuf::from)
+    let dir = non_empty_env_path("RIGG_PREFIX_DIR")
         .or_else(|| dirs::data_local_dir().map(|d| d.join("rigg").join("prefixes")))?;
-    Some(dir.to_string_lossy().into_owned())
+    dir.to_str().map(ToOwned::to_owned)
 }
 
 /// Loads and merges all existing layers from `paths`.
 ///
-/// Missing files are silently skipped so `rigg` works with zero config.
+/// Truly absent files are skipped, while dangling symlinks and permission errors are reported.
 ///
 /// # Errors
 ///
-/// Returns [`EngineError`] if an existing config file cannot be read or parsed.
+/// Returns [`EngineError`] if an existing or broken config file cannot be read or parsed.
 pub fn load_config(paths: &ConfigPaths) -> Result<LoadedConfig, EngineError> {
     let mut merged = Config::default();
     let mut loaded_files = Vec::new();
@@ -77,12 +76,15 @@ pub fn load_config(paths: &ConfigPaths) -> Result<LoadedConfig, EngineError> {
     ];
 
     for path in candidates.into_iter().flatten() {
-        if !path.exists() {
-            continue;
+        match load_file(path) {
+            Ok(layer) => {
+                merged = merged.merge(&layer);
+                loaded_files.push(path.to_path_buf());
+            }
+            Err(EngineError::ReadConfig { ref source, .. })
+                if source.kind() == ErrorKind::NotFound && path.symlink_metadata().is_err() => {}
+            Err(err) => return Err(err),
         }
-        let layer = load_file(path)?;
-        merged = merged.merge(&layer);
-        loaded_files.push(path.to_path_buf());
     }
 
     Ok(LoadedConfig {
@@ -119,6 +121,12 @@ pub fn load_file(path: &Path) -> Result<Config, EngineError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -162,5 +170,20 @@ mod tests {
         let base = loaded.config.profiles.get("base").unwrap();
         assert_eq!(base.gamemode, Some(true));
         assert_eq!(base.mangohud, Some(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_dangling_symlink_instead_of_silently_skipping() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("broken.json");
+        std::os::unix::fs::symlink(dir.path().join("missing-target.json"), &broken).unwrap();
+
+        let paths = ConfigPaths {
+            system_nix: broken,
+            user_nix: None,
+            user_overrides: None,
+        };
+        assert!(load_config(&paths).is_err());
     }
 }

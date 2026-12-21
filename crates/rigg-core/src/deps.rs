@@ -1,7 +1,7 @@
 //! Curated winetricks dependency catalog and lossless `overrides.toml` editing.
 
 use thiserror::Error;
-use toml_edit::{Array, DocumentMut, Item, Table, Value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
 /// A curated winetricks verb entry shown in `rigg deps` / `fzf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,9 +184,14 @@ pub enum TomlEditError {
     /// Existing TOML file could not be parsed.
     #[error("failed to parse TOML document: {0}")]
     Parse(#[from] toml_edit::TomlError),
-    /// Target `games` or `games.<name>` entry is not a TOML table.
-    #[error("invalid TOML structure at `{0}`: expected a table")]
-    InvalidStructure(String),
+    /// Target TOML key has an unexpected value type.
+    #[error("invalid TOML structure at `{path}`: expected {expected}")]
+    InvalidStructure {
+        /// Dotted TOML key path.
+        path: String,
+        /// Expected TOML type (e.g. `"a table"`, `"an array"`).
+        expected: &'static str,
+    },
 }
 
 /// Formats a [`DepEntry`] into a tab-separated line suitable for `fzf`.
@@ -211,36 +216,42 @@ pub fn parse_fzf_verb(line: &str) -> Option<&str> {
 ///
 /// # Errors
 ///
-/// Returns [`TomlEditError`] if `toml_src` is invalid TOML or has a non-table at `games.<game>`.
+/// Returns [`TomlEditError`] if `toml_src` is invalid TOML or has a non-table/non-array at `games.<game>.deps`.
 pub fn add_game_deps_toml(
     toml_src: &str,
     game: &str,
     verbs: &[String],
 ) -> Result<(String, Vec<String>), TomlEditError> {
+    let cleaned: Vec<&str> = verbs
+        .iter()
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return Ok((toml_src.to_owned(), Vec::new()));
+    }
+
     let mut doc: DocumentMut = toml_src.parse()?;
 
-    let games_table = ensure_table(doc.as_table_mut(), "games")?;
-    let entry_table = ensure_table(games_table, game)?;
+    let games_table = ensure_table_like(doc.as_table_mut(), "games", "games")?;
+    let entry_table = ensure_table_like(games_table, game, &format!("games.{game}"))?;
 
-    let deps_item = entry_table
-        .entry("deps")
-        .or_insert_with(|| Item::Value(Value::Array(Array::new())));
-    let Some(deps_array) = deps_item.as_array_mut() else {
-        return Err(TomlEditError::InvalidStructure(format!(
-            "games.{game}.deps"
-        )));
+    if !entry_table.contains_key("deps") {
+        entry_table.insert("deps", Item::Value(Value::Array(Array::new())));
+    }
+    let Some(deps_array) = entry_table.get_mut("deps").and_then(Item::as_array_mut) else {
+        return Err(TomlEditError::InvalidStructure {
+            path: format!("games.{game}.deps"),
+            expected: "an array",
+        });
     };
 
     let mut added = Vec::new();
-    for verb in verbs {
-        let trimmed = verb.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let already_present = deps_array.iter().any(|val| val.as_str() == Some(trimmed));
+    for verb in cleaned {
+        let already_present = deps_array.iter().any(|val| val.as_str() == Some(verb));
         if !already_present {
-            deps_array.push(trimmed);
-            added.push(trimmed.to_owned());
+            deps_array.push(verb);
+            added.push(verb.to_owned());
         }
     }
 
@@ -264,22 +275,29 @@ pub fn remove_game_deps_toml(
     let Some(games_item) = doc.get_mut("games") else {
         return Ok((doc.to_string(), Vec::new()));
     };
-    let Some(games_table) = games_item.as_table_mut() else {
-        return Err(TomlEditError::InvalidStructure("games".to_owned()));
+    let Some(games_table) = games_item.as_table_like_mut() else {
+        return Err(TomlEditError::InvalidStructure {
+            path: "games".to_owned(),
+            expected: "a table",
+        });
     };
     let Some(game_item) = games_table.get_mut(game) else {
         return Ok((doc.to_string(), Vec::new()));
     };
-    let Some(entry_table) = game_item.as_table_mut() else {
-        return Err(TomlEditError::InvalidStructure(format!("games.{game}")));
+    let Some(entry_table) = game_item.as_table_like_mut() else {
+        return Err(TomlEditError::InvalidStructure {
+            path: format!("games.{game}"),
+            expected: "a table",
+        });
     };
     let Some(deps_item) = entry_table.get_mut("deps") else {
         return Ok((doc.to_string(), Vec::new()));
     };
     let Some(deps_array) = deps_item.as_array_mut() else {
-        return Err(TomlEditError::InvalidStructure(format!(
-            "games.{game}.deps"
-        )));
+        return Err(TomlEditError::InvalidStructure {
+            path: format!("games.{game}.deps"),
+            expected: "an array",
+        });
     };
 
     let mut removed = Vec::new();
@@ -296,14 +314,23 @@ pub fn remove_game_deps_toml(
     Ok((doc.to_string(), removed))
 }
 
-fn ensure_table<'a>(parent: &'a mut Table, key: &str) -> Result<&'a mut Table, TomlEditError> {
-    let item = parent.entry(key).or_insert_with(|| {
+fn ensure_table_like<'a>(
+    parent: &'a mut dyn TableLike,
+    key: &str,
+    full_path: &str,
+) -> Result<&'a mut dyn TableLike, TomlEditError> {
+    if !parent.contains_key(key) {
         let mut table = Table::new();
         table.set_implicit(key == "games");
-        Item::Table(table)
-    });
-    item.as_table_mut()
-        .ok_or_else(|| TomlEditError::InvalidStructure(key.to_owned()))
+        parent.insert(key, Item::Table(table));
+    }
+    parent
+        .get_mut(key)
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| TomlEditError::InvalidStructure {
+            path: full_path.to_owned(),
+            expected: "a table",
+        })
 }
 
 #[cfg(test)]
@@ -311,8 +338,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adds_and_removes_deps_preserving_comments() {
-        let initial = "# local overrides\n[games.cyberpunk]\nrunner = \"ge\"\n";
+    fn adds_and_removes_deps_preserving_comments_and_inline_tables() {
+        let initial = "# local overrides\n[games]\ncyberpunk = { runner = \"ge\" }\n";
         let (updated, added) = add_game_deps_toml(
             initial,
             "cyberpunk",
@@ -322,13 +349,22 @@ mod tests {
 
         assert_eq!(added, vec!["vcrun2022", "corefonts"]);
         assert!(updated.contains("# local overrides"));
-        assert!(updated.contains("runner = \"ge\""));
-        assert!(updated.contains("deps = [\"vcrun2022\", \"corefonts\"]"));
+        assert!(updated.contains("vcrun2022"));
+        assert!(updated.contains("corefonts"));
 
         let (after_rm, removed) =
             remove_game_deps_toml(&updated, "cyberpunk", &["corefonts".into()]).unwrap();
         assert_eq!(removed, vec!["corefonts"]);
-        assert!(after_rm.contains("deps = [\"vcrun2022\"]"));
+        assert!(after_rm.contains("vcrun2022"));
+        assert!(!after_rm.contains("corefonts"));
+    }
+
+    #[test]
+    fn empty_verbs_does_not_mutate_toml() {
+        let initial = "# untouched\n";
+        let (updated, added) = add_game_deps_toml(initial, "skyrim", &[]).unwrap();
+        assert_eq!(updated, initial);
+        assert_eq!(added, Vec::<String>::new());
     }
 
     #[test]
