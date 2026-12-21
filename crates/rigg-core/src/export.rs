@@ -19,6 +19,10 @@ pub fn export_config_nix(config: &Config) -> String {
         lines.push(format!("  defaultProfiles = {items};"));
     }
 
+    if let Some(runner) = &config.default_runner {
+        lines.push(format!("  defaultRunner = {};", nix_string(runner)));
+    }
+
     if !config.profiles.is_empty() {
         lines.push("  profiles = {".to_owned());
         for (name, profile) in &config.profiles {

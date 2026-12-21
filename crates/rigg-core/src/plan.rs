@@ -425,6 +425,9 @@ fn resolve_in_prefix(
         ExecMode::InPrefix => true,
         ExecMode::Native => false,
         ExecMode::Auto => companion_in_prefix.unwrap_or_else(|| {
+            if game.runner.as_deref() == Some("native") {
+                return false;
+            }
             let is_win_ext = std::path::Path::new(exe).extension().is_some_and(|ext| {
                 ext.eq_ignore_ascii_case("exe")
                     || ext.eq_ignore_ascii_case("bat")
@@ -490,6 +493,9 @@ fn apply_umu_runner(
     is_direct_mode: bool,
     provenance: &mut BTreeMap<String, ProvenanceEntry>,
 ) -> Result<Vec<String>, PlanError> {
+    if game.runner.as_deref() == Some("native") {
+        return Ok(command_line);
+    }
     let uses_umu = game.runner.is_some() || game.umu_id.is_some();
     if !uses_umu {
         return Ok(command_line);

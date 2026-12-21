@@ -5,6 +5,7 @@
 pub mod config_loader;
 pub mod deps;
 pub mod exec;
+pub mod steam_compat;
 
 use std::path::PathBuf;
 
@@ -16,6 +17,7 @@ pub use deps::{
     pick_game_with_fzf,
 };
 pub use exec::{ExecutionOutcome, execute_plan, list_active_scopes, spawn_shell, stop_scope};
+pub use steam_compat::{discover_sniper_run, sync_missing_prefix_deps};
 
 /// Errors produced by `rigg-engine`.
 #[derive(Debug, Error)]

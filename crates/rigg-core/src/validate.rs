@@ -38,6 +38,9 @@ pub enum ValidationError {
         /// Second game claiming the AppID.
         second: String,
     },
+    /// `default_runner` references a runner name that does not exist in `runners`.
+    #[error("default_runner references unknown runner `{0}`")]
+    UnknownDefaultRunner(String),
     /// A registered runner has an empty path.
     #[error("runner `{0}` has an empty path")]
     EmptyRunnerPath(String),
@@ -80,6 +83,14 @@ pub fn validate_config(config: &Config) -> Result<(), Vec<ValidationError>> {
         }
     }
 
+    if let Some(runner) = &config.default_runner
+        && runner != "native"
+        && !runner.starts_with('/')
+        && !config.runners.contains_key(runner)
+    {
+        errors.push(ValidationError::UnknownDefaultRunner(runner.clone()));
+    }
+
     for (name, runner) in &config.runners {
         if runner.path.trim().is_empty() {
             errors.push(ValidationError::EmptyRunnerPath(name.clone()));
@@ -97,6 +108,7 @@ pub fn validate_config(config: &Config) -> Result<(), Vec<ValidationError>> {
             }
         }
         if let Some(runner) = &game.runner
+            && runner != "native"
             && !runner.starts_with('/')
             && !config.runners.contains_key(runner)
         {

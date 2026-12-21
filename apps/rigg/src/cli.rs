@@ -48,7 +48,14 @@ pub(crate) enum DepsCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     Run(LaunchArgs),
-    Explain(LaunchArgs),
+    Explain {
+        launch: LaunchArgs,
+        steam_compat: bool,
+    },
+    SteamCompat {
+        verb: String,
+        command: Vec<String>,
+    },
     Shell {
         game: String,
         launch: LaunchArgs,
@@ -88,7 +95,8 @@ USAGE:
   rigg [OPTIONS] -- <COMMAND> [ARGS...]
   rigg [OPTIONS] <GAME|COMMAND> [ARGS...]
   rigg run [OPTIONS] -- <COMMAND> [ARGS...]
-  rigg explain [OPTIONS] [-- <COMMAND> [ARGS...]]
+  rigg explain [--steam-compat] [OPTIONS] [-- <COMMAND> [ARGS...]]
+  rigg steam-compat <VERB> [ARGS...]
   rigg shell <GAME> [OPTIONS] [-- <COMMAND> [ARGS...]]
   rigg exec <GAME> [--in-prefix|--native] [OPTIONS] <COMPANION|EXE> [ARGS...]
   rigg deps [GAME] [--install]
@@ -129,9 +137,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
         "run" => Ok(Command::Run(parse_launch_args(
             args.get(1..).unwrap_or(&[]),
         )?)),
-        "explain" => Ok(Command::Explain(parse_launch_args(
-            args.get(1..).unwrap_or(&[]),
-        )?)),
+        "explain" => parse_explain(args.get(1..).unwrap_or(&[])),
+        "steam-compat" => parse_steam_compat(args.get(1..).unwrap_or(&[])),
         "shell" => parse_shell(args.get(1..).unwrap_or(&[])),
         "exec" => parse_exec(args.get(1..).unwrap_or(&[])),
         "deps" => parse_deps(args.get(1..).unwrap_or(&[])),
@@ -172,6 +179,42 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
         "completions" => parse_completions(args.get(1..).unwrap_or(&[])),
         _ => Ok(Command::Run(parse_launch_args(args)?)),
     }
+}
+
+fn parse_explain(args: &[String]) -> Result<Command, String> {
+    let mut steam_compat = false;
+    let mut rest = Vec::new();
+    let mut after_sep = false;
+
+    for arg in args {
+        if after_sep {
+            rest.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            after_sep = true;
+            rest.push(arg.clone());
+        } else if arg == "--steam-compat" {
+            steam_compat = true;
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+
+    Ok(Command::Explain {
+        launch: parse_launch_args(&rest)?,
+        steam_compat,
+    })
+}
+
+fn parse_steam_compat(args: &[String]) -> Result<Command, String> {
+    let Some((verb, command)) = args.split_first() else {
+        return Err("usage: rigg steam-compat <VERB> [ARGS...]".to_owned());
+    };
+    Ok(Command::SteamCompat {
+        verb: verb.clone(),
+        command: command.to_vec(),
+    })
 }
 
 fn parse_deps(args: &[String]) -> Result<Command, String> {
@@ -495,13 +538,16 @@ mod tests {
 
         assert_eq!(
             cmd,
-            Command::Explain(LaunchArgs {
-                explicit_game: Some("elden-ring".into()),
-                add_profiles: s(&["hdr"]),
-                remove_profiles: s(&["mangohud"]),
-                extra_env: BTreeMap::from([("PROTON_LOG".into(), "1".into())]),
-                command: s(&["game.exe", "--fullscreen"]),
-            })
+            Command::Explain {
+                launch: LaunchArgs {
+                    explicit_game: Some("elden-ring".into()),
+                    add_profiles: s(&["hdr"]),
+                    remove_profiles: s(&["mangohud"]),
+                    extra_env: BTreeMap::from([("PROTON_LOG".into(), "1".into())]),
+                    command: s(&["game.exe", "--fullscreen"]),
+                },
+                steam_compat: false,
+            }
         );
     }
 }

@@ -82,15 +82,48 @@
             };
           }
         );
+      mkRiggCompat =
+        pkgs: riggPkg:
+        pkgs.runCommand "rigg-steamcompattool" { } ''
+          mkdir -p $out
+          cat > $out/compatibilitytool.vdf <<'EOF'
+          "compatibilitytools"
+          {
+            "compat_tools"
+            {
+              "rigg"
+              {
+                "install_path" "."
+                "display_name" "rigg"
+                "from_oslist"  "windows"
+                "to_oslist"    "linux"
+              }
+            }
+          }
+          EOF
+          cat > $out/toolmanifest.vdf <<'EOF'
+          "manifest"
+          {
+            "version" "2"
+            "commandline" "/rigg-compat %verb%"
+          }
+          EOF
+          cat > $out/rigg-compat <<EOF
+          #!${pkgs.runtimeShell}
+          exec ${pkgs.lib.getExe riggPkg} steam-compat "\$@"
+          EOF
+          chmod +x $out/rigg-compat
+        '';
     in
     {
       packages = forAllSystems (
         { pkgs, ... }:
         let
           rigg = mkRigg pkgs;
+          rigg-compat = mkRiggCompat pkgs rigg;
         in
         {
-          inherit rigg;
+          inherit rigg rigg-compat;
           default = rigg;
         }
       );

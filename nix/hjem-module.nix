@@ -42,12 +42,16 @@ in
     xdg.config.files."rigg/nix.json".source = configFile;
 
     files = mkIf cfg.linkSteamCompatTools (
-      lib.mapAttrs' (
+      (lib.mapAttrs' (
         name: runner:
         lib.nameValuePair ".steam/root/compatibilitytools.d/${name}" {
           source = shared.runnerPath runner.package;
         }
-      ) cfg.runners
+      ) cfg.runners)
+      // {
+        ".steam/root/compatibilitytools.d/rigg".source =
+          self.packages.${pkgs.stdenv.hostPlatform.system}.rigg-compat;
+      }
     );
   };
 }

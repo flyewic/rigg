@@ -31,6 +31,8 @@ pub struct Config {
     pub display: DisplayConfig,
     /// Profiles automatically enabled for every launch on this host.
     pub default_profiles: Vec<String>,
+    /// Default runner name from `runners` (or absolute path) used by `rigg steam-compat`.
+    pub default_runner: Option<String>,
     /// Named compatibility runners (Proton-GE, Proton-CachyOS, Wine, etc.).
     pub runners: BTreeMap<String, RunnerConfig>,
     /// Named composable launch profiles.
@@ -46,6 +48,7 @@ impl Default for Config {
             tools: ToolsConfig::default(),
             display: DisplayConfig::default(),
             default_profiles: Vec::new(),
+            default_runner: None,
             runners: BTreeMap::new(),
             profiles: BTreeMap::new(),
             games: BTreeMap::new(),
@@ -84,6 +87,9 @@ impl Config {
 
         if !overlay.default_profiles.is_empty() {
             out.default_profiles.clone_from(&overlay.default_profiles);
+        }
+        if overlay.default_runner.is_some() {
+            out.default_runner.clone_from(&overlay.default_runner);
         }
 
         for (name, runner) in &overlay.runners {

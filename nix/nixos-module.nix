@@ -60,6 +60,12 @@ in
       description = "Automatically add registered runners to programs.steam.extraCompatPackages.";
     };
 
+    enableSteamCompatTool = mkOption {
+      type = types.bool;
+      default = true;
+      description = "Register `rigg` itself as a Steam Play compatibility tool in programs.steam.extraCompatPackages.";
+    };
+
     mangohudPackage = mkOption {
       type = types.nullOr types.package;
       default = null;
@@ -90,8 +96,10 @@ in
 
     environment.etc."rigg/config.json".source = configFile;
 
-    programs.steam.extraCompatPackages = mkIf cfg.wireSteamCompatTools (
-      lib.mapAttrsToList (_: r: r.package) cfg.runners
-    );
+    programs.steam.extraCompatPackages =
+      (lib.optionals cfg.enableSteamCompatTool [
+        self.packages.${pkgs.stdenv.hostPlatform.system}.rigg-compat
+      ])
+      ++ (lib.optionals cfg.wireSteamCompatTools (lib.mapAttrsToList (_: r: r.package) cfg.runners));
   };
 }

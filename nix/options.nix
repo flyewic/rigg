@@ -233,6 +233,12 @@ in
       description = "Profiles enabled automatically on this host.";
     };
 
+    defaultRunner = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Default runner name from `runners` (or absolute path) used by `rigg steam-compat`.";
+    };
+
     runners = mkOption {
       type = types.attrsOf runnerSubmodule;
       default = { };
@@ -330,6 +336,7 @@ in
             ;
         };
         default_profiles = cfg.defaultProfiles;
+        default_runner = cfg.defaultRunner;
         runners = lib.mapAttrs (
           _: r:
           dropNulls {
