@@ -26,11 +26,24 @@ pub(crate) struct LaunchArgs {
 pub(crate) enum Command {
     Run(LaunchArgs),
     Explain(LaunchArgs),
-    Validate { path: Option<PathBuf> },
+    Shell {
+        game: String,
+        launch: LaunchArgs,
+    },
+    ExportNix {
+        game: Option<String>,
+        file: Option<PathBuf>,
+    },
+    Validate {
+        path: Option<PathBuf>,
+    },
     Profiles,
     Runners,
+    Games,
     Ps,
-    Kill { query: String },
+    Kill {
+        query: String,
+    },
     Completions(Shell),
     Help,
     Version,
@@ -42,12 +55,15 @@ rigg - composable NixOS-native game runner
 
 USAGE:
   rigg [OPTIONS] -- <COMMAND> [ARGS...]
-  rigg <COMMAND> [ARGS...]
+  rigg [OPTIONS] <GAME|COMMAND> [ARGS...]
   rigg run [OPTIONS] -- <COMMAND> [ARGS...]
   rigg explain [OPTIONS] [-- <COMMAND> [ARGS...]]
+  rigg shell <GAME> [OPTIONS] [-- <COMMAND> [ARGS...]]
+  rigg export-nix [GAME] [--file <PATH>]
   rigg validate [PATH]
   rigg profiles
   rigg runners
+  rigg games
   rigg ps
   rigg kill <scope-or-query>
   rigg completions <bash|zsh|fish>
@@ -78,6 +94,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
         "explain" => Ok(Command::Explain(parse_launch_args(
             args.get(1..).unwrap_or(&[]),
         )?)),
+        "shell" => parse_shell(args.get(1..).unwrap_or(&[])),
+        "export-nix" => parse_export_nix(args.get(1..).unwrap_or(&[])),
         "validate" => parse_validate(args.get(1..).unwrap_or(&[])),
         "profiles" => {
             if args.len() > 1 {
@@ -90,6 +108,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
                 return Err("`rigg runners` takes no arguments".to_owned());
             }
             Ok(Command::Runners)
+        }
+        "games" => {
+            if args.len() > 1 {
+                return Err("`rigg games` takes no arguments".to_owned());
+            }
+            Ok(Command::Games)
         }
         "ps" => {
             if args.len() > 1 {
@@ -108,6 +132,48 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
         "completions" => parse_completions(args.get(1..).unwrap_or(&[])),
         _ => Ok(Command::Run(parse_launch_args(args)?)),
     }
+}
+
+fn parse_shell(args: &[String]) -> Result<Command, String> {
+    let Some((game, rest)) = args.split_first() else {
+        return Err("usage: rigg shell <GAME> [OPTIONS] [-- <COMMAND> [ARGS...]]".to_owned());
+    };
+    let launch = parse_launch_args(rest)?;
+    Ok(Command::Shell {
+        game: game.clone(),
+        launch,
+    })
+}
+
+fn parse_export_nix(args: &[String]) -> Result<Command, String> {
+    let mut game = None;
+    let mut file = None;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        if arg == "--file" {
+            let Some(path) = args.get(idx + 1) else {
+                return Err("--file requires a path".to_owned());
+            };
+            file = Some(PathBuf::from(path));
+            idx += 2;
+        } else if let Some(path) = arg.strip_prefix("--file=") {
+            if path.is_empty() {
+                return Err("--file requires a non-empty path".to_owned());
+            }
+            file = Some(PathBuf::from(path));
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `rigg export-nix`"));
+        } else if game.is_none() {
+            game = Some(arg.clone());
+            idx += 1;
+        } else {
+            return Err("usage: rigg export-nix [GAME] [--file <PATH>]".to_owned());
+        }
+    }
+
+    Ok(Command::ExportNix { game, file })
 }
 
 fn parse_validate(args: &[String]) -> Result<Command, String> {

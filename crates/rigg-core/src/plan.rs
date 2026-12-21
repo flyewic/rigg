@@ -19,6 +19,12 @@ pub enum PlanError {
     /// A game requested via `--game` does not exist.
     #[error("unknown game `{0}`")]
     UnknownGame(String),
+    /// Direct launch was requested for a game that has no `exe` configured.
+    #[error("game `{0}` has no `exe` configured for direct launch")]
+    MissingGameExe(String),
+    /// A game references a runner that does not exist in `config.runners`.
+    #[error("unknown runner `{0}`")]
+    UnknownRunner(String),
 }
 
 /// Identifies which configuration layer supplied a resolved setting.
@@ -30,6 +36,8 @@ pub enum SettingSource {
     Profile(String),
     /// Inline override from `config.games.<name>`.
     Game(String),
+    /// Named runner from `config.runners`.
+    Runner(String),
     /// Command-line flag (`--env`, `+profile`, etc.).
     Cli,
     /// Implicit setting derived by a wrapper (e.g. `ENABLE_HDR_WSI=1` for HDR gamescope).
@@ -42,6 +50,7 @@ impl fmt::Display for SettingSource {
             Self::HostDisplay => write!(f, "host display"),
             Self::Profile(name) => write!(f, "profile:{name}"),
             Self::Game(name) => write!(f, "game:{name}"),
+            Self::Runner(name) => write!(f, "runner:{name}"),
             Self::Cli => write!(f, "cli"),
             Self::Derived(reason) => write!(f, "derived:{reason}"),
         }
@@ -76,6 +85,8 @@ pub struct PlanRequest {
     pub steam_app_id: Option<u64>,
     /// Optional unit suffix (e.g. PID) for deterministic `systemd-run --unit` naming.
     pub scope_id: Option<String>,
+    /// Optional base directory used for default `WINEPREFIX` paths (`<dir>/<game>`).
+    pub default_prefix_dir: Option<String>,
 }
 
 /// Complete, ready-to-execute launch plan assembled by `rigg-core`.
@@ -85,6 +96,8 @@ pub struct LaunchPlan {
     pub program: String,
     /// Arguments passed to [`LaunchPlan::program`].
     pub args: Vec<String>,
+    /// Optional working directory for the launched process.
+    pub working_dir: Option<String>,
     /// Environment variables to set for the child process.
     pub env: BTreeMap<String, String>,
     /// Environment variables to unset for the child process.
@@ -104,17 +117,18 @@ pub struct LaunchPlan {
 /// Resolves profiles, game overrides, and wrapper pipeline into a [`LaunchPlan`].
 ///
 /// Wrapper ordering is fixed so tools never conflict:
-/// `systemd-run --user --scope` -> `gamemoderun` -> `gamescope` -> `mangohud` -> target command.
+/// `systemd-run --user --scope` -> `gamemoderun` -> `gamescope` -> `mangohud` -> `umu-run` -> target command.
 ///
 /// # Errors
 ///
-/// Returns [`PlanError`] if no command was provided or an explicit game/profile does not exist.
+/// Returns [`PlanError`] if no command was provided or an explicit game/profile/runner does not exist.
 pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPlan, PlanError> {
-    let Some(target_program) = req.command.first() else {
-        return Err(PlanError::EmptyCommand);
-    };
+    let (matched_game, mut command_line, is_direct_mode) = resolve_target(config, req)?;
+    let target_program = command_line
+        .first()
+        .cloned()
+        .ok_or(PlanError::EmptyCommand)?;
 
-    let matched_game = match_game(config, req, target_program)?;
     let active_profiles = resolve_profile_list(config, req, matched_game.as_deref())?;
 
     let mut provenance: BTreeMap<String, ProvenanceEntry> = BTreeMap::new();
@@ -132,6 +146,7 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
         );
     }
 
+    let mut working_dir = None;
     if let Some(game_name) = &matched_game
         && let Some(game) = config.games.get(game_name)
     {
@@ -141,6 +156,23 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
             &SettingSource::Game(game_name.clone()),
             &mut provenance,
         );
+        working_dir = game.working_dir.clone().or_else(|| {
+            if is_direct_mode {
+                game.exe.as_deref().and_then(parent_dir)
+            } else {
+                None
+            }
+        });
+        command_line = apply_umu_runner(
+            config,
+            req,
+            game_name,
+            game,
+            &mut effective,
+            command_line,
+            is_direct_mode,
+            &mut provenance,
+        )?;
     }
 
     for (key, value) in &req.extra_env {
@@ -153,13 +185,12 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
         );
     }
 
-    let mut command_line = req.command.clone();
     command_line = wrap_pipeline(
         config,
         &mut effective,
         command_line,
         matched_game.as_deref(),
-        target_program,
+        &target_program,
         req.scope_id.as_deref(),
         &mut provenance,
     );
@@ -173,6 +204,7 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
     Ok(LaunchPlan {
         program,
         args,
+        working_dir,
         env: effective.env,
         unset_env: effective.unset_env,
         pre_hooks: effective.pre_hooks,
@@ -181,6 +213,143 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
         active_profiles,
         provenance: provenance.into_values().collect(),
     })
+}
+
+fn resolve_target(
+    config: &Config,
+    req: &PlanRequest,
+) -> Result<(Option<String>, Vec<String>, bool), PlanError> {
+    if req.command.is_empty() {
+        let Some(game_name) = &req.explicit_game else {
+            return Err(PlanError::EmptyCommand);
+        };
+        let Some(game) = config.games.get(game_name) else {
+            return Err(PlanError::UnknownGame(game_name.clone()));
+        };
+        let Some(exe) = &game.exe else {
+            return Err(PlanError::MissingGameExe(game_name.clone()));
+        };
+        let mut cmd = vec![exe.clone()];
+        cmd.extend(game.args.iter().cloned());
+        return Ok((Some(game_name.clone()), cmd, true));
+    }
+
+    // Direct-mode shorthand: `rigg <game> [extra_args...]` when `<game>` matches a configured game.
+    if req.explicit_game.is_none()
+        && let Some(first) = req.command.first()
+        && !first.contains('/')
+        && let Some(game) = config.games.get(first)
+        && let Some(exe) = &game.exe
+    {
+        let mut cmd = vec![exe.clone()];
+        cmd.extend(game.args.iter().cloned());
+        cmd.extend(req.command.get(1..).unwrap_or(&[]).iter().cloned());
+        return Ok((Some(first.clone()), cmd, true));
+    }
+
+    let target_program = req.command.first().ok_or(PlanError::EmptyCommand)?;
+    let matched = match_game(config, req, target_program)?;
+    Ok((matched, req.command.clone(), false))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure helper keeping build_launch_plan readable"
+)]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "single mode flag distinguishes direct vs wrapped invocation"
+)]
+fn apply_umu_runner(
+    config: &Config,
+    req: &PlanRequest,
+    game_name: &str,
+    game: &crate::config::GameConfig,
+    effective: &mut Profile,
+    mut command_line: Vec<String>,
+    is_direct_mode: bool,
+    provenance: &mut BTreeMap<String, ProvenanceEntry>,
+) -> Result<Vec<String>, PlanError> {
+    let uses_umu = game.runner.is_some() || game.umu_id.is_some();
+    if !uses_umu {
+        return Ok(command_line);
+    }
+
+    if let Some(runner_spec) = &game.runner {
+        let (path, source) = if runner_spec.starts_with('/') {
+            (
+                runner_spec.clone(),
+                SettingSource::Game(game_name.to_owned()),
+            )
+        } else {
+            let Some(runner) = config.runners.get(runner_spec) else {
+                return Err(PlanError::UnknownRunner(runner_spec.clone()));
+            };
+            (
+                runner.path.clone(),
+                SettingSource::Runner(runner_spec.clone()),
+            )
+        };
+        effective.env.insert("PROTONPATH".to_owned(), path.clone());
+        record(provenance, "env.PROTONPATH".to_owned(), path, source);
+    }
+
+    if let Some(prefix) = &game.prefix {
+        effective
+            .env
+            .insert("WINEPREFIX".to_owned(), prefix.clone());
+        record(
+            provenance,
+            "env.WINEPREFIX".to_owned(),
+            prefix.clone(),
+            SettingSource::Game(game_name.to_owned()),
+        );
+    } else if let Some(base_dir) = &req.default_prefix_dir {
+        let slug = sanitize_unit_slug(game_name);
+        let default_prefix = format!("{base_dir}/{slug}");
+        effective
+            .env
+            .insert("WINEPREFIX".to_owned(), default_prefix.clone());
+        record(
+            provenance,
+            "env.WINEPREFIX".to_owned(),
+            default_prefix,
+            SettingSource::Derived("default_prefix_dir".to_owned()),
+        );
+    }
+
+    let game_id = game.umu_id.as_deref().unwrap_or("umu-default");
+    let game_id_source = if game.umu_id.is_some() {
+        SettingSource::Game(game_name.to_owned())
+    } else {
+        SettingSource::Derived("umu-run".to_owned())
+    };
+    effective
+        .env
+        .insert("GAMEID".to_owned(), game_id.to_owned());
+    record(
+        provenance,
+        "env.GAMEID".to_owned(),
+        game_id.to_owned(),
+        game_id_source,
+    );
+
+    if is_direct_mode {
+        let mut wrapped = vec![config.tools.umu_run_bin().to_owned()];
+        wrapped.extend(command_line);
+        command_line = wrapped;
+    }
+
+    Ok(command_line)
+}
+
+fn parent_dir(path: &str) -> Option<String> {
+    let (dir, _) = path.rsplit_once('/')?;
+    if dir.is_empty() {
+        Some("/".to_owned())
+    } else {
+        Some(dir.to_owned())
+    }
 }
 
 fn match_game(
@@ -692,5 +861,62 @@ mod tests {
         assert_eq!(plan.active_profiles, Vec::<String>::new());
         assert_eq!(plan.program, "glxgears");
         assert_eq!(plan.args, Vec::<String>::new());
+    }
+
+    #[test]
+    fn direct_mode_launches_via_umu_run_with_runner_and_prefix() {
+        let mut config = sample_config();
+        config.tools.umu_run = Some("/nix/store/umu/bin/umu-run".into());
+        config.runners.insert(
+            "ge".into(),
+            crate::config::RunnerConfig {
+                path: "/nix/store/proton-ge".into(),
+                description: None,
+            },
+        );
+        config.games.insert(
+            "cyberpunk".into(),
+            GameConfig {
+                exe: Some("/var/games/cyberpunk/bin/Cyberpunk2077.exe".into()),
+                args: vec!["--launcher-skip".into()],
+                runner: Some("ge".into()),
+                umu_id: Some("umu-1091500".into()),
+                ..GameConfig::default()
+            },
+        );
+
+        let req = PlanRequest {
+            command: vec!["cyberpunk".into()],
+            remove_profiles: vec!["base".into()],
+            default_prefix_dir: Some("/home/user/.local/share/rigg/prefixes".into()),
+            ..PlanRequest::default()
+        };
+
+        let plan = build_launch_plan(&config, &req).unwrap();
+        assert_eq!(plan.matched_game.as_deref(), Some("cyberpunk"));
+        assert_eq!(plan.program, "/nix/store/umu/bin/umu-run");
+        assert_eq!(
+            plan.args,
+            vec![
+                "/var/games/cyberpunk/bin/Cyberpunk2077.exe",
+                "--launcher-skip"
+            ]
+        );
+        assert_eq!(
+            plan.working_dir.as_deref(),
+            Some("/var/games/cyberpunk/bin")
+        );
+        assert_eq!(
+            plan.env.get("PROTONPATH").map(String::as_str),
+            Some("/nix/store/proton-ge")
+        );
+        assert_eq!(
+            plan.env.get("WINEPREFIX").map(String::as_str),
+            Some("/home/user/.local/share/rigg/prefixes/cyberpunk")
+        );
+        assert_eq!(
+            plan.env.get("GAMEID").map(String::as_str),
+            Some("umu-1091500")
+        );
     }
 }

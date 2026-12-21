@@ -4,10 +4,9 @@ v0.1 starts intentionally small: wrap mode (`rigg %command%`), layered Nix JSON 
 
 These are the larger NixOS-centric gaming ideas to explore once the core feels solid.
 
-## 1. Direct Mode & Library Auto-Discovery (`umu-run`)
+## 1. Library Auto-Discovery
 - Point `rigg` at library roots (e.g. `/var/games`) to auto-discover standalone/non-Steam games via drop-in `.rigg.toml` files or executable scanning.
-- Run Windows games directly via `umu-run` (`pkgs.umu-launcher`) using runners registered in `config.runners` and `GAMEID` for automatic `umu-protonfixes`.
-- `rigg list` to show discovered + declared games, `rigg <game>` to launch directly.
+- `rigg list` to show discovered + declared games alongside manually declared ones.
 
 ## 2. Prefix & Storage Superpowers
 - **Btrfs CoW golden prefix:** Maintain a pre-warmed base Wine/Proton prefix (fonts, `vcrun2022`, DXVK) and create new game prefixes instantly via Linux `FICLONE` ioctl (falling back to regular copy on non-CoW filesystems).
@@ -22,10 +21,8 @@ These are the larger NixOS-centric gaming ideas to explore once the core feels s
 - **CPU affinity & frame gen wrappers:** Built-in stages for dual-CCD X3D `taskset` pinning, `obs-vkcapture`, and `lsfg-vk`.
 
 ## 4. Fast-Iteration & Debugging DX
-- `rigg shell <game>`: Drop into a shell with that game's exact `WINEPREFIX`, `PROTONPATH`, and resolved env vars for running `winetricks` or `winecfg`.
 - `rigg logs <game>`: Capture per-run stdout/stderr and `PROTON_LOG` into a clean XDG state log directory.
-- `rigg set <game> ...` + `rigg export-nix <game>`: Mutate `~/.config/rigg/overrides.toml` live while tuning a game, then print the minimal Nix attrset to paste into your NixOS config.
-- `rigg ps` / `rigg kill <game>`: Inspect and terminate active `rigg-*.scope` cgroups.
+- `rigg set <game> ...`: Mutate `~/.config/rigg/overrides.toml` from the CLI while tuning a game (pairs with `rigg export-nix`).
 
 ## 5. Launcher Ecosystem Bridges (Without Mandatory GUI)
 - `rigg sync-desktop`: Generate `.desktop` entries for discovered games so Fuzzel, Noctalia, or any app launcher sees them natively.

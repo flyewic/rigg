@@ -51,6 +51,14 @@ pub struct LoadedConfig {
     pub loaded_files: Vec<PathBuf>,
 }
 
+/// Returns the default base directory for `WINEPREFIX` paths (`$XDG_DATA_HOME/rigg/prefixes`).
+pub fn default_prefix_dir() -> Option<String> {
+    let dir = env::var_os("RIGG_PREFIX_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("rigg").join("prefixes")))?;
+    Some(dir.to_string_lossy().into_owned())
+}
+
 /// Loads and merges all existing layers from `paths`.
 ///
 /// Missing files are silently skipped so `rigg` works with zero config.

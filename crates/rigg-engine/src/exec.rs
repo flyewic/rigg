@@ -30,6 +30,9 @@ pub fn execute_plan(plan: &LaunchPlan) -> Result<ExecutionOutcome, EngineError> 
 
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args);
+    if let Some(dir) = &plan.working_dir {
+        cmd.current_dir(dir);
+    }
     for key in &plan.unset_env {
         cmd.env_remove(key);
     }
@@ -152,6 +155,41 @@ pub fn stop_scope(query: &str) -> Result<String, EngineError> {
     Ok(unit)
 }
 
+/// Spawns an interactive shell (or one-off command) configured with `plan`'s environment.
+///
+/// # Errors
+///
+/// Returns [`EngineError::SpawnFailed`] if the shell or command cannot be spawned.
+pub fn spawn_shell(plan: &LaunchPlan, command: &[String]) -> Result<i32, EngineError> {
+    let (program, args): (String, Vec<String>) = if let Some((first, rest)) = command.split_first()
+    {
+        (first.clone(), rest.to_vec())
+    } else {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+        (shell, Vec::new())
+    };
+
+    let mut cmd = Command::new(&program);
+    cmd.args(&args);
+    if let Some(dir) = &plan.working_dir
+        && std::path::Path::new(dir).is_dir()
+    {
+        cmd.current_dir(dir);
+    }
+    for key in &plan.unset_env {
+        cmd.env_remove(key);
+    }
+    cmd.envs(&plan.env);
+    if let Some(game) = &plan.matched_game {
+        cmd.env("RIGG_SHELL_GAME", game);
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|source| EngineError::SpawnFailed { program, source })?;
+    Ok(status_to_code(status))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -165,6 +203,7 @@ mod tests {
         let plan = LaunchPlan {
             program: "sh".into(),
             args: vec!["-c".into(), "exit 7".into()],
+            working_dir: None,
             env: BTreeMap::new(),
             unset_env: Vec::new(),
             pre_hooks: Vec::new(),

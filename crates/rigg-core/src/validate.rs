@@ -41,6 +41,14 @@ pub enum ValidationError {
     /// A registered runner has an empty path.
     #[error("runner `{0}` has an empty path")]
     EmptyRunnerPath(String),
+    /// A game references a runner name that does not exist in `runners`.
+    #[error("game `{game}` references unknown runner `{runner}`")]
+    UnknownGameRunner {
+        /// Game key in `config.games`.
+        game: String,
+        /// Missing runner name.
+        runner: String,
+    },
 }
 
 /// Validates `config`, returning all discovered [`ValidationError`]s.
@@ -79,6 +87,15 @@ pub fn validate_config(config: &Config) -> Result<(), Vec<ValidationError>> {
                     profile: profile.clone(),
                 });
             }
+        }
+        if let Some(runner) = &game.runner
+            && !runner.starts_with('/')
+            && !config.runners.contains_key(runner)
+        {
+            errors.push(ValidationError::UnknownGameRunner {
+                game: game_name.clone(),
+                runner: runner.clone(),
+            });
         }
         if let Some(app_id) = game.steam_app_id {
             if let Some(first) = steam_ids.get(&app_id) {

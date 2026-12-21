@@ -320,6 +320,18 @@ pub struct GameConfig {
     pub steam_app_id: Option<u64>,
     /// Case-insensitive substring matched against the target executable basename.
     pub match_exe: Option<String>,
+    /// Direct-mode executable path (used when launching via `rigg <game>`).
+    pub exe: Option<String>,
+    /// Default arguments appended to `exe` in direct mode.
+    pub args: Vec<String>,
+    /// Working directory for the game process (defaults to `exe`'s parent directory in direct mode).
+    pub working_dir: Option<String>,
+    /// Named runner from `config.runners` (or an absolute path) used with `umu-run`.
+    pub runner: Option<String>,
+    /// Explicit `WINEPREFIX` directory for `umu-run`.
+    pub prefix: Option<String>,
+    /// `GAMEID` passed to `umu-run` for `umu-protonfixes` (e.g. `"umu-1245620"`).
+    pub umu_id: Option<String>,
     /// Named profiles to apply for this game.
     pub profiles: Vec<String>,
     /// Inline overrides applied after all profiles.
@@ -334,10 +346,24 @@ impl GameConfig {
         } else {
             overlay.profiles.clone()
         };
+        let args = if overlay.args.is_empty() {
+            self.args.clone()
+        } else {
+            overlay.args.clone()
+        };
 
         Self {
             steam_app_id: overlay.steam_app_id.or(self.steam_app_id),
             match_exe: overlay.match_exe.clone().or_else(|| self.match_exe.clone()),
+            exe: overlay.exe.clone().or_else(|| self.exe.clone()),
+            args,
+            working_dir: overlay
+                .working_dir
+                .clone()
+                .or_else(|| self.working_dir.clone()),
+            runner: overlay.runner.clone().or_else(|| self.runner.clone()),
+            prefix: overlay.prefix.clone().or_else(|| self.prefix.clone()),
+            umu_id: overlay.umu_id.clone().or_else(|| self.umu_id.clone()),
             profiles,
             overrides: self.overrides.merge(&overlay.overrides),
         }

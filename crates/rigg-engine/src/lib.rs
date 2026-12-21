@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-pub use config_loader::{ConfigPaths, LoadedConfig, load_config, load_file};
-pub use exec::{ExecutionOutcome, execute_plan, list_active_scopes, stop_scope};
+pub use config_loader::{ConfigPaths, LoadedConfig, default_prefix_dir, load_config, load_file};
+pub use exec::{ExecutionOutcome, execute_plan, list_active_scopes, spawn_shell, stop_scope};
 
 /// Errors produced by `rigg-engine`.
 #[derive(Debug, Error)]

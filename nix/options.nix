@@ -194,6 +194,36 @@ in
               default = null;
               description = "Case-insensitive substring matched against the executable basename.";
             };
+            exe = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = "Direct-mode executable path launched via `rigg <game>`.";
+            };
+            args = mkOption {
+              type = types.listOf types.str;
+              default = [ ];
+              description = "Default arguments passed to `exe` in direct mode.";
+            };
+            workingDir = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = "Working directory for the game process.";
+            };
+            runner = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = "Named runner from `runners` (or absolute path) used with `umu-run`.";
+            };
+            prefix = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = "Explicit WINEPREFIX directory for `umu-run`.";
+            };
+            umuId = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = "GAMEID passed to `umu-run` for umu-protonfixes (e.g. `umu-1245620`).";
+            };
             profiles = mkOption {
               type = types.listOf types.str;
               default = [ ];
@@ -244,7 +274,15 @@ in
           // (dropNulls {
             steam_app_id = g.steamAppId;
             match_exe = g.matchExe;
-            inherit (g) profiles;
+            working_dir = g.workingDir;
+            umu_id = g.umuId;
+            inherit (g)
+              exe
+              args
+              runner
+              prefix
+              profiles
+              ;
           })
         ) cfg.games;
       };
