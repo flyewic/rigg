@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use config_loader::{ConfigPaths, LoadedConfig, load_config, load_file};
-pub use exec::{ExecutionOutcome, execute_plan};
+pub use exec::{ExecutionOutcome, execute_plan, list_active_scopes, stop_scope};
 
 /// Errors produced by `rigg-engine`.
 #[derive(Debug, Error)]
@@ -47,4 +47,7 @@ pub enum EngineError {
         /// Underlying I/O error.
         source: std::io::Error,
     },
+    /// Failed to query or stop a systemd user scope.
+    #[error("systemctl failed: {0}")]
+    SystemctlFailed(String),
 }

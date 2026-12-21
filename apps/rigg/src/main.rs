@@ -12,7 +12,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use rigg_core::{LaunchPlan, PlanRequest, build_launch_plan, validate_config};
-use rigg_engine::{ConfigPaths, execute_plan, load_config, load_file};
+use rigg_engine::{
+    ConfigPaths, execute_plan, list_active_scopes, load_config, load_file, stop_scope,
+};
 
 use crate::cli::{Command, LaunchArgs, USAGE, parse_args};
 
@@ -42,6 +44,8 @@ fn main() -> ExitCode {
         Command::Validate { path } => run_validate(path.as_deref()),
         Command::Profiles => run_profiles(),
         Command::Runners => run_runners(),
+        Command::Ps => run_ps(),
+        Command::Kill { query } => run_kill(&query),
         Command::Explain(launch) => run_explain(launch),
         Command::Run(launch) => run_launch(launch),
     }
@@ -139,6 +143,38 @@ fn run_runners() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn run_ps() -> ExitCode {
+    match list_active_scopes() {
+        Ok(units) if units.is_empty() => {
+            println!("No active rigg scopes.");
+            ExitCode::SUCCESS
+        }
+        Ok(units) => {
+            for unit in units {
+                println!("{unit}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_kill(query: &str) -> ExitCode {
+    match stop_scope(query) {
+        Ok(unit) => {
+            println!("stopped {unit}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("rigg: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_explain(mut launch: LaunchArgs) -> ExitCode {
@@ -240,8 +276,8 @@ fn print_explain(loaded_files: &[std::path::PathBuf], plan: &LaunchPlan) {
     );
 
     println!("command:");
-    let mut full = vec![plan.program.clone()];
-    full.extend(plan.args.iter().cloned());
+    let mut full = vec![shell_quote(&plan.program)];
+    full.extend(plan.args.iter().map(|arg| shell_quote(arg)));
     println!("  {}", full.join(" "));
 
     if !plan.env.is_empty() {
@@ -275,4 +311,17 @@ fn print_explain(loaded_files: &[std::path::PathBuf], plan: &LaunchPlan) {
             println!("  {} = {} ({})", entry.key, entry.value, entry.source);
         }
     }
+}
+
+fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'-' | b'_' | b'=' | b':' | b'+' | b'@')
+        })
+    {
+        return arg.to_owned();
+    }
+    let escaped = arg.replace('\'', "'\\''");
+    format!("'{escaped}'")
 }

@@ -15,10 +15,19 @@ let
   shared = import ./options.nix { inherit lib; };
   cfg = config.programs.rigg;
 
+  gamescopePath =
+    if config.programs.gamescope.enable then
+      if config.programs.gamescope.capSysNice then
+        "/run/wrappers/bin/gamescope"
+      else
+        "${pkgs.gamescope}/bin/gamescope"
+    else
+      null;
+
   tools = {
     systemd_run = "${pkgs.systemd}/bin/systemd-run";
     gamemoderun = lib.optionalString config.programs.gamemode.enable "${pkgs.gamemode}/bin/gamemoderun";
-    gamescope = lib.optionalString config.programs.gamescope.enable "${pkgs.gamescope}/bin/gamescope";
+    gamescope = gamescopePath;
     mangohud = if cfg.mangohudPackage != null then "${cfg.mangohudPackage}/bin/mangohud" else null;
   };
 

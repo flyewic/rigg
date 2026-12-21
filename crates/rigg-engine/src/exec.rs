@@ -76,6 +76,82 @@ fn status_to_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
+/// Lists active `rigg-*.scope` units in the user's systemd instance.
+///
+/// # Errors
+///
+/// Returns [`EngineError::SystemctlFailed`] if `systemctl` cannot be executed.
+pub fn list_active_scopes() -> Result<Vec<String>, EngineError> {
+    let output = Command::new("systemctl")
+        .args([
+            "--user",
+            "list-units",
+            "--type=scope",
+            "--state=active",
+            "--no-legend",
+            "--plain",
+            "rigg-*.scope",
+        ])
+        .output()
+        .map_err(|err| EngineError::SystemctlFailed(err.to_string()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(EngineError::SystemctlFailed(stderr.trim().to_owned()));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let units = stdout
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(ToOwned::to_owned)
+        .collect();
+    Ok(units)
+}
+
+/// Stops an active `rigg-*.scope` unit by exact name or substring match.
+///
+/// # Errors
+///
+/// Returns [`EngineError::SystemctlFailed`] if no unique active scope matches or `systemctl stop` fails.
+pub fn stop_scope(query: &str) -> Result<String, EngineError> {
+    let active = list_active_scopes()?;
+    let matches: Vec<String> = if active.iter().any(|u| u == query) {
+        vec![query.to_owned()]
+    } else {
+        active.into_iter().filter(|u| u.contains(query)).collect()
+    };
+
+    let unit = match matches.as_slice() {
+        [] => {
+            return Err(EngineError::SystemctlFailed(format!(
+                "no active rigg scope matching `{query}`"
+            )));
+        }
+        [only] => only.clone(),
+        many => {
+            return Err(EngineError::SystemctlFailed(format!(
+                "ambiguous scope `{query}`; matches: {}",
+                many.join(", ")
+            )));
+        }
+    };
+
+    let status = Command::new("systemctl")
+        .args(["--user", "stop", &unit])
+        .status()
+        .map_err(|err| EngineError::SystemctlFailed(err.to_string()))?;
+
+    if !status.success() {
+        return Err(EngineError::SystemctlFailed(format!(
+            "`systemctl --user stop {unit}` exited with code {}",
+            status_to_code(status)
+        )));
+    }
+
+    Ok(unit)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

@@ -29,6 +29,8 @@ pub(crate) enum Command {
     Validate { path: Option<PathBuf> },
     Profiles,
     Runners,
+    Ps,
+    Kill { query: String },
     Completions(Shell),
     Help,
     Version,
@@ -46,6 +48,8 @@ USAGE:
   rigg validate [PATH]
   rigg profiles
   rigg runners
+  rigg ps
+  rigg kill <scope-or-query>
   rigg completions <bash|zsh|fish>
 
 LAUNCH OPTIONS:
@@ -86,6 +90,20 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
                 return Err("`rigg runners` takes no arguments".to_owned());
             }
             Ok(Command::Runners)
+        }
+        "ps" => {
+            if args.len() > 1 {
+                return Err("`rigg ps` takes no arguments".to_owned());
+            }
+            Ok(Command::Ps)
+        }
+        "kill" => {
+            let [query] = args.get(1..).unwrap_or(&[]) else {
+                return Err("usage: rigg kill <scope-or-query>".to_owned());
+            };
+            Ok(Command::Kill {
+                query: query.clone(),
+            })
         }
         "completions" => parse_completions(args.get(1..).unwrap_or(&[])),
         _ => Ok(Command::Run(parse_launch_args(args)?)),

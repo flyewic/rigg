@@ -383,6 +383,8 @@ fn wrap_pipeline(
             config.tools.systemd_run_bin().to_owned(),
             "--user".to_owned(),
             "--scope".to_owned(),
+            "--quiet".to_owned(),
+            "--collect".to_owned(),
             format!("--unit={unit}"),
             "--".to_owned(),
         ];
@@ -643,6 +645,8 @@ mod tests {
             vec![
                 "--user",
                 "--scope",
+                "--quiet",
+                "--collect",
                 "--unit=rigg-elden-ring-42.scope",
                 "--",
                 "/nix/store/gm/bin/gamemoderun",

@@ -103,9 +103,9 @@
       hjemModules.default = import ./nix/hjem-module.nix { inherit self; };
 
       checks = forAllSystems (
-        { pkgs, ... }:
+        { pkgs, system }:
         let
-          rigg = self.packages.${pkgs.stdenv.hostPlatform.system}.rigg;
+          rigg = self.packages.${system}.rigg;
           sampleConfig = pkgs.writeText "rigg-sample.json" (
             builtins.toJSON {
               version = 1;
@@ -130,12 +130,42 @@
               };
             }
           );
+          nixosTest = nixpkgs.lib.nixosSystem {
+            inherit system;
+            modules = [
+              self.nixosModules.default
+              {
+                fileSystems."/" = {
+                  device = "/dev/null";
+                  fsType = "ext4";
+                };
+                boot.loader.grub.device = "nodev";
+                system.stateVersion = "25.05";
+                programs.gamescope = {
+                  enable = true;
+                  capSysNice = true;
+                };
+                programs.rigg = {
+                  enable = true;
+                  display = {
+                    width = 2560;
+                    height = 1440;
+                    refresh = 165;
+                    hdr = false;
+                  };
+                  defaultProfiles = [ "base" ];
+                  profiles.base.systemdScope = true;
+                };
+              }
+            ];
+          };
         in
         {
           validate-sample = pkgs.runCommand "rigg-validate-sample" { } ''
             ${pkgs.lib.getExe rigg} validate ${sampleConfig}
             touch $out
           '';
+          nixos-module = nixosTest.config.environment.etc."rigg/config.json".source;
         }
       );
 
