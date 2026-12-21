@@ -194,8 +194,10 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, String> {
 
     match first {
         "-h" | "--help" | "help" => Ok(Command::Help),
-        "-V" | "--version" | "version" => Ok(Command::Version),
-        "--skill" => Ok(Command::Skill),
+        "-V" | "--version" | "version" => {
+            parse_no_args("version", args.get(1..).unwrap_or(&[]), Command::Version)
+        }
+        "--skill" => parse_no_args("--skill", args.get(1..).unwrap_or(&[]), Command::Skill),
         "run" => parse_run(args.get(1..).unwrap_or(&[])),
         "explain" => parse_explain(args.get(1..).unwrap_or(&[])),
         "steam-compat" => parse_steam_compat(args.get(1..).unwrap_or(&[])),
@@ -244,7 +246,10 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
     if args.first().is_some_and(|a| is_help_flag(a)) {
         return Ok(Command::Help);
     }
-    Ok(Command::Run(parse_launch_args(args)?))
+    match parse_launch_args(args)? {
+        Some(launch) => Ok(Command::Run(launch)),
+        None => Ok(Command::Help),
+    }
 }
 
 fn parse_explain(args: &[String]) -> Result<Command, String> {
@@ -424,13 +429,13 @@ fn parse_fixes_apply(args: &[String]) -> Result<Command, String> {
             let Some(name) = args.get(idx + 1) else {
                 return Err("--as requires a game name".to_owned());
             };
-            if name.is_empty() {
+            if name.is_empty() || name.starts_with('-') {
                 return Err("--as requires a non-empty game name".to_owned());
             }
             as_game = Some(name.clone());
             idx += 2;
         } else if let Some(name) = arg.strip_prefix("--as=") {
-            if name.is_empty() {
+            if name.is_empty() || name.starts_with('-') {
                 return Err("--as requires a non-empty game name".to_owned());
             }
             as_game = Some(name.to_owned());
@@ -462,13 +467,13 @@ fn parse_fixes_lookup(args: &[String]) -> Result<Command, String> {
             let Some(name) = args.get(idx + 1) else {
                 return Err("--apply requires a game name".to_owned());
             };
-            if name.is_empty() {
+            if name.is_empty() || name.starts_with('-') {
                 return Err("--apply requires a non-empty game name".to_owned());
             }
             apply_as = Some(name.clone());
             idx += 2;
         } else if let Some(name) = arg.strip_prefix("--apply=") {
-            if name.is_empty() {
+            if name.is_empty() || name.starts_with('-') {
                 return Err("--apply requires a non-empty game name".to_owned());
             }
             apply_as = Some(name.to_owned());
@@ -696,7 +701,9 @@ fn parse_shell(args: &[String]) -> Result<Command, String> {
     if rest.first().is_some_and(|a| is_help_flag(a)) {
         return Ok(Command::Help);
     }
-    let launch = parse_launch_args(rest)?;
+    let Some(launch) = parse_launch_args(rest)? else {
+        return Ok(Command::Help);
+    };
     if launch.explicit_game.is_some() {
         return Err("`rigg shell` already takes <GAME> positionally; omit `--game`".to_owned());
     }
@@ -719,13 +726,13 @@ fn parse_export_nix(args: &[String]) -> Result<Command, String> {
             let Some(path) = args.get(idx + 1) else {
                 return Err("--file requires a path".to_owned());
             };
-            if path.is_empty() {
+            if path.is_empty() || path.starts_with('-') {
                 return Err("--file requires a non-empty path".to_owned());
             }
             file = Some(PathBuf::from(path));
             idx += 2;
         } else if let Some(path) = arg.strip_prefix("--file=") {
-            if path.is_empty() {
+            if path.is_empty() || path.starts_with('-') {
                 return Err("--file requires a non-empty path".to_owned());
             }
             file = Some(PathBuf::from(path));
@@ -780,11 +787,14 @@ fn parse_completions(args: &[String]) -> Result<Command, String> {
     }
 }
 
-fn parse_launch_args(args: &[String]) -> Result<LaunchArgs, String> {
+fn parse_launch_args(args: &[String]) -> Result<Option<LaunchArgs>, String> {
     let mut parsed = LaunchArgs::default();
     let mut idx = 0;
 
     while let Some(arg) = args.get(idx) {
+        if is_help_flag(arg) {
+            return Ok(None);
+        }
         if arg == "--" {
             parsed.saw_separator = true;
             parsed
@@ -809,7 +819,7 @@ fn parse_launch_args(args: &[String]) -> Result<LaunchArgs, String> {
         break;
     }
 
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
 fn consume_common_launch_flag(
@@ -825,14 +835,14 @@ fn consume_common_launch_flag(
         let Some(name) = args.get(idx + 1) else {
             return Err("--game requires a value".to_owned());
         };
-        if name.is_empty() {
+        if name.is_empty() || name.starts_with('-') {
             return Err("--game requires a non-empty value".to_owned());
         }
         parsed.explicit_game = Some(name.clone());
         return Ok(Some(2));
     }
     if let Some(name) = arg.strip_prefix("--game=") {
-        if name.is_empty() {
+        if name.is_empty() || name.starts_with('-') {
             return Err("--game requires a non-empty value".to_owned());
         }
         parsed.explicit_game = Some(name.to_owned());
@@ -947,6 +957,55 @@ mod tests {
     #[test]
     fn rejects_empty_game_and_file_values() {
         assert!(parse_args(&s(&["run", "--game", "", "--", "sh"])).is_err());
+        assert!(parse_args(&s(&["run", "--game", "--help"])).is_err());
         assert!(parse_args(&s(&["export-nix", "--file", ""])).is_err());
+        assert!(parse_args(&s(&["--skill", "extra"])).is_err());
+    }
+
+    #[test]
+    fn parses_saves_logs_fixes_and_help_after_profiles() {
+        assert_eq!(
+            parse_args(&s(&["saves", "list", "elden-ring"])).unwrap(),
+            Command::Saves(SavesCommand::List {
+                game: Some("elden-ring".into()),
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["saves", "snapshot", "elden-ring"])).unwrap(),
+            Command::Saves(SavesCommand::Snapshot {
+                game: "elden-ring".into(),
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["saves", "backup", "elden-ring"])).unwrap(),
+            Command::Saves(SavesCommand::Backup {
+                game: "elden-ring".into(),
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["logs", "elden-ring", "-n", "50"])).unwrap(),
+            Command::Logs(LogsArgs {
+                game: Some("elden-ring".into()),
+                list: false,
+                path_only: false,
+                tail_lines: Some(50),
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["fixes", "apply", "cs2", "--as", "cs"])).unwrap(),
+            Command::Fixes(FixesCommand::Apply {
+                query: "cs2".into(),
+                as_game: Some("cs".into()),
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["run", "+hdr", "-h"])).unwrap(),
+            Command::Help
+        );
+        assert_eq!(
+            parse_args(&s(&["shell", "elden-ring", "+hdr", "--help"])).unwrap(),
+            Command::Help
+        );
+        assert_eq!(parse_args(&s(&["--skill"])).unwrap(), Command::Skill);
     }
 }

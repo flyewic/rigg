@@ -15,12 +15,14 @@ use std::process::ExitCode;
 use rigg_core::{
     CURATED_DEPS, ExecMode, FixRecipe, LaunchMode, LaunchPlan, PlanRequest, SteamCompatRequest,
     ValidationMode, build_exec_plan, build_launch_plan, build_steam_compat_plan, builtin_fixes,
-    export_config_nix, export_game_nix, find_builtin_fix, validate_config_with_mode,
+    export_config_nix, export_game_nix, find_builtin_fix, plan_save_mounts,
+    validate_config_with_mode,
 };
 use rigg_engine::{
     ConfigPaths, DepsMutation, EngineError, SaveMountAction, WinetricksRuntime,
     apply_fix_to_overrides, default_log_dir, default_ludusavi_backup_dir, default_prefix_dir,
-    default_saves_dir, discover_sniper_run, execute_plan_with_log, fetch_lutris_installers,
+    default_saves_dir, discover_sniper_run, discover_steam_compatdata_prefix,
+    ensure_proton_prefix_initialized, execute_plan_with_log, fetch_lutris_installers,
     install_winetricks_deps, latest_game_log, list_active_scopes, list_game_logs,
     list_logged_games, load_config, load_file, mutate_overrides_deps, pick_deps_with_fzf,
     pick_game_with_fzf, prepare_run_log, run_ludusavi_backup, run_ludusavi_restore,
@@ -328,7 +330,25 @@ fn resolve_game_plan_for_env(
     if !has_exe {
         launch.command.push("sh".to_owned());
     }
-    build_launch_plan(config, &to_plan_request(launch))
+    let mut plan = build_launch_plan(config, &to_plan_request(launch))?;
+
+    // For Steam-managed games without an explicit `prefix`, prefer Steam's compatdata pfx
+    // over a synthetic default prefix dir so `rigg saves` and `rigg deps` target the real prefix.
+    if let Some(cfg) = config.games.get(game)
+        && cfg.prefix.is_none()
+        && let Some(app_id) = cfg.steam_app_id
+        && let Some(steam_pfx) = discover_steam_compatdata_prefix(app_id)
+    {
+        plan.env.insert("WINEPREFIX".to_owned(), steam_pfx.clone());
+        let saves = cfg.saves_slice();
+        if !saves.is_empty()
+            && let Some(saves_dir) = resolve_effective_saves_dir(config)
+        {
+            plan.save_mounts = plan_save_mounts(&saves_dir, game, &steam_pfx, saves);
+        }
+    }
+
+    Ok(plan)
 }
 
 fn winetricks_runtime_for_plan(config: &rigg_core::Config, plan: &LaunchPlan) -> WinetricksRuntime {
@@ -575,6 +595,14 @@ fn run_logs(args: &LogsArgs) -> ExitCode {
     };
 
     let Some(game) = &args.game else {
+        if args.tail_lines.is_some() {
+            eprintln!("rigg: `-n`/`--lines` requires a <GAME> argument");
+            return ExitCode::from(2);
+        }
+        if args.path_only {
+            println!("{}", base_dir.display());
+            return ExitCode::SUCCESS;
+        }
         match list_logged_games(&base_dir) {
             Ok(games) if games.is_empty() => {
                 println!("No game logs recorded in {}.", base_dir.display());
@@ -629,13 +657,14 @@ fn run_logs(args: &LogsArgs) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let contents = match std::fs::read_to_string(&latest) {
-        Ok(text) => text,
+    let bytes = match std::fs::read(&latest) {
+        Ok(raw) => raw,
         Err(err) => {
             eprintln!("rigg: failed to read `{}`: {err}", latest.display());
             return ExitCode::FAILURE;
         }
     };
+    let contents = String::from_utf8_lossy(&bytes);
 
     if let Some(limit) = args.tail_lines {
         let lines: Vec<&str> = contents.lines().collect();
@@ -651,8 +680,7 @@ fn run_logs(args: &LogsArgs) -> ExitCode {
 
 fn prepare_optional_log(plan: &LaunchPlan) -> Option<std::path::PathBuf> {
     let base_dir = default_log_dir()?;
-    let label = plan.matched_game.as_deref().unwrap_or(&plan.program);
-    prepare_run_log(&base_dir, label).ok()
+    prepare_run_log(&base_dir, &plan.scope_label).ok()
 }
 
 fn resolve_effective_saves_dir(config: &rigg_core::Config) -> Option<String> {
@@ -702,8 +730,18 @@ fn run_saves_list(game: Option<&str>) -> ExitCode {
             );
         } else {
             for mount in &plan.save_mounts {
-                let linked = Path::new(&mount.prefix_path).is_symlink();
-                let status = if linked { "linked" } else { "unlinked" };
+                let prefix_path = Path::new(&mount.prefix_path);
+                let external_path = Path::new(&mount.external_path);
+                let status = match std::fs::symlink_metadata(prefix_path) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if std::fs::read_link(prefix_path).ok().as_deref() == Some(external_path) {
+                            "linked"
+                        } else {
+                            "wrong-link"
+                        }
+                    }
+                    _ => "unlinked",
+                };
                 println!(
                     "[{status}] {}\n  prefix:   {}\n  external: {}",
                     mount.spec, mount.prefix_path, mount.external_path
@@ -721,7 +759,8 @@ fn run_saves_list(game: Option<&str>) -> ExitCode {
 
     let mut found = false;
     for (name, cfg) in &loaded.config.games {
-        if cfg.saves.is_empty() && !cfg.save_backup.unwrap_or(false) {
+        let saves = cfg.saves_slice();
+        if saves.is_empty() && !cfg.save_backup.unwrap_or(false) {
             continue;
         }
         found = true;
@@ -730,7 +769,7 @@ fn run_saves_list(game: Option<&str>) -> ExitCode {
         } else {
             ""
         };
-        println!("{name}\t{} mount(s){backup}", cfg.saves.len());
+        println!("{name}\t{} mount(s){backup}", saves.len());
     }
     if !found {
         println!("No games have `saves` or `save_backup` configured.");
@@ -855,7 +894,7 @@ fn run_saves_ludusavi(game: &str, op: LudusaviOp) -> ExitCode {
 
     let result = match op {
         LudusaviOp::Backup => run_ludusavi_backup(ludusavi_bin, title, &backup_dir, wineprefix),
-        LudusaviOp::Restore => run_ludusavi_restore(ludusavi_bin, title, &backup_dir, wineprefix),
+        LudusaviOp::Restore => run_ludusavi_restore(ludusavi_bin, title, &backup_dir),
     };
 
     match result {
@@ -876,6 +915,17 @@ fn run_saves_ludusavi(game: &str, op: LudusaviOp) -> ExitCode {
 
 fn sync_plan_saves_before_launch(plan: &LaunchPlan) {
     if plan.save_mounts.is_empty() {
+        return;
+    }
+    // Avoid pre-creating `drive_c/users/steamuser/...` inside an uninitialized prefix;
+    // Proton/Wine will initialize `drive_c` on first run, and saves link on subsequent runs
+    // (or immediately in `run_steam_compat`, which initializes `pfx/` first).
+    if let Some(pfx) = plan.env.get("WINEPREFIX")
+        && !Path::new(pfx).join("drive_c").is_dir()
+    {
+        eprintln!(
+            "rigg: note: prefix `{pfx}` is not initialized yet; skipping pre-launch save symlinks until next launch"
+        );
         return;
     }
     if let Err(err) = sync_save_mounts(&plan.save_mounts) {
@@ -961,7 +1011,11 @@ fn run_fixes_lookup(query: &str, apply_as: Option<&str>) -> ExitCode {
 
     let Some(best) = hits.first() else {
         println!("No Lutris games found for `{query}`.");
-        return ExitCode::SUCCESS;
+        return if apply_as.is_some() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
     };
 
     println!(
@@ -982,7 +1036,11 @@ fn run_fixes_lookup(query: &str, apply_as: Option<&str>) -> ExitCode {
 
     if recipes.is_empty() {
         println!("No Lutris installers found for `{}`.", best.slug);
-        return ExitCode::SUCCESS;
+        return if apply_as.is_some() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
     }
 
     let chosen = recipes
@@ -1171,8 +1229,14 @@ fn run_steam_compat(verb: &str, command: &[String]) -> ExitCode {
     if plan.is_game_launch
         && let Some(compat_data) = &plan.compat_data_path
     {
+        let compat_dir = Path::new(compat_data);
+        if !plan.launch.save_mounts.is_empty()
+            && let Err(err) = ensure_proton_prefix_initialized(compat_dir, &plan)
+        {
+            eprintln!("rigg: warning: prefix init before save sync failed: {err}");
+        }
         let winetricks = loaded.config.tools.winetricks_bin();
-        if let Err(err) = sync_missing_prefix_deps(winetricks, Path::new(compat_data), &plan) {
+        if let Err(err) = sync_missing_prefix_deps(winetricks, compat_dir, &plan) {
             eprintln!("rigg: warning: dep auto-sync failed: {err}");
         }
     }

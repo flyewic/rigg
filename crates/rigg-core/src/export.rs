@@ -153,8 +153,8 @@ fn push_game_fields(lines: &mut Vec<String>, game: &GameConfig, indent: usize) {
     if !game.companions.is_empty() {
         push_companions(lines, &game.companions, indent);
     }
-    if !game.saves.is_empty() {
-        lines.push(format!("{pad}saves = {};", format_str_list(&game.saves)));
+    if let Some(saves) = &game.saves {
+        lines.push(format!("{pad}saves = {};", format_str_list(saves)));
     }
     if let Some(backup) = game.save_backup {
         lines.push(format!("{pad}saveBackup = {backup};"));

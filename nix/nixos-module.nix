@@ -16,8 +16,11 @@ let
   cfg = config.programs.rigg;
 
   gamescopePath =
-    if config.programs.gamescope.enable && config.programs.gamescope.capSysNice then
-      "${config.security.wrapperDir}/gamescope"
+    if config.programs.gamescope.enable then
+      if config.programs.gamescope.capSysNice then
+        "${config.security.wrapperDir}/gamescope"
+      else
+        "${config.programs.gamescope.package}/bin/gamescope"
     else
       null;
 

@@ -358,9 +358,9 @@ in
               description = "Companion apps (trainers, mod managers, helpers) for this game.";
             };
             saves = mkOption {
-              type = types.listOf types.str;
-              default = [ ];
-              description = "Prefix-relative savegame paths symlinked outside the prefix under `savesDir` (e.g. `<appdata>/EldenRing`).";
+              type = types.nullOr (types.listOf types.str);
+              default = null;
+              description = "Prefix-relative savegame paths symlinked outside the prefix under `savesDir` (`[]` clears built-in/lower-layer saves).";
             };
             saveBackup = mkOption {
               type = types.nullOr types.bool;
@@ -437,8 +437,44 @@ in
                 companions = lib.mapAttrs (_: serializeCompanion) g.companions;
               })
             ) cfg.games;
+            mergeGame =
+              base: overlay:
+              let
+                appendUnique = a: b: lib.unique (a ++ b);
+                baseClean = base;
+                overlayClean = lib.filterAttrs (
+                  k: v:
+                  !(
+                    builtins.elem k [
+                      "deps"
+                      "unset_env"
+                      "pre_hooks"
+                      "post_hooks"
+                    ]
+                    && v == [ ]
+                  )
+                ) overlay;
+              in
+              (lib.recursiveUpdate baseClean overlayClean)
+              // (lib.optionalAttrs (base ? deps && overlay ? deps && overlay.deps != [ ]) {
+                deps = appendUnique base.deps overlay.deps;
+              })
+              // (lib.optionalAttrs (base ? unset_env && overlay ? unset_env && overlay.unset_env != [ ]) {
+                unset_env = appendUnique base.unset_env overlay.unset_env;
+              })
+              // (lib.optionalAttrs (base ? pre_hooks && overlay ? pre_hooks && overlay.pre_hooks != [ ]) {
+                pre_hooks = appendUnique base.pre_hooks overlay.pre_hooks;
+              })
+              // (lib.optionalAttrs (base ? post_hooks && overlay ? post_hooks && overlay.post_hooks != [ ]) {
+                post_hooks = appendUnique base.post_hooks overlay.post_hooks;
+              });
+            mergedBuiltinAndUser =
+              builtinGames
+              // (lib.mapAttrs (
+                name: userGame: if builtinGames ? ${name} then mergeGame builtinGames.${name} userGame else userGame
+              ) userGames);
           in
-          if cfg.enableBuiltInFixes then lib.recursiveUpdate builtinGames userGames else userGames;
+          if cfg.enableBuiltInFixes then mergedBuiltinAndUser else userGames;
       };
       jsonFile = pkgs.writeText "${name}.json" (builtins.toJSON raw);
       validateArgs = lib.optionalString partial "--partial ";

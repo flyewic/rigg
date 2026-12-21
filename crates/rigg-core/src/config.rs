@@ -489,8 +489,8 @@ pub struct GameConfig {
     pub profiles: Option<Vec<String>>,
     /// Companion apps (trainers, mod managers, helpers) for this game.
     pub companions: BTreeMap<String, CompanionConfig>,
-    /// Savegame paths inside the prefix to symlink out to `saves_dir` (e.g. `"<appdata>/EldenRing"`).
-    pub saves: Vec<String>,
+    /// Savegame paths inside the prefix to symlink out to `saves_dir` (`Some([])` clears lower layers).
+    pub saves: Option<Vec<String>>,
     /// Automatically run `ludusavi backup` after the game exits.
     pub save_backup: Option<bool>,
     /// Optional explicit game title in Ludusavi's manifest (defaults to game key).
@@ -511,6 +511,11 @@ impl GameConfig {
         self.args.as_deref().unwrap_or(&[])
     }
 
+    /// Returns the configured save paths slice (empty when unset).
+    pub fn saves_slice(&self) -> &[String] {
+        self.saves.as_deref().unwrap_or(&[])
+    }
+
     fn merge(&self, overlay: &Self) -> Self {
         let mut companions = self.companions.clone();
         for (name, companion) in &overlay.companions {
@@ -518,12 +523,6 @@ impl GameConfig {
                 companions.insert(name.clone(), existing.merge(companion));
             } else {
                 companions.insert(name.clone(), companion.clone());
-            }
-        }
-        let mut saves = self.saves.clone();
-        for path in &overlay.saves {
-            if !saves.contains(path) {
-                saves.push(path.clone());
             }
         }
 
@@ -541,7 +540,7 @@ impl GameConfig {
             umu_id: overlay.umu_id.clone().or_else(|| self.umu_id.clone()),
             profiles: overlay.profiles.clone().or_else(|| self.profiles.clone()),
             companions,
-            saves,
+            saves: overlay.saves.clone().or_else(|| self.saves.clone()),
             save_backup: overlay.save_backup.or(self.save_backup),
             ludusavi_name: overlay
                 .ludusavi_name

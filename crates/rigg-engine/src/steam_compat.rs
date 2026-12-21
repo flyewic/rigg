@@ -33,6 +33,45 @@ pub fn discover_sniper_run() -> Option<String> {
         };
     }
 
+    for lib in discover_steam_libraries() {
+        let candidate = lib
+            .join("steamapps")
+            .join("common")
+            .join("SteamLinuxRuntime_sniper")
+            .join("run");
+        if candidate.is_file() {
+            return candidate.to_str().map(ToOwned::to_owned);
+        }
+    }
+
+    None
+}
+
+/// Locates `<SteamLibrary>/steamapps/compatdata/<steam_app_id>/pfx` for a Steam game.
+#[must_use]
+pub fn discover_steam_compatdata_prefix(steam_app_id: u64) -> Option<String> {
+    if let Some(compat_data) = env::var_os("STEAM_COMPAT_DATA_PATH").filter(|v| !v.is_empty()) {
+        let pfx = PathBuf::from(compat_data).join("pfx");
+        if pfx.is_dir() {
+            return pfx.to_str().map(ToOwned::to_owned);
+        }
+    }
+
+    let app_dir = steam_app_id.to_string();
+    for lib in discover_steam_libraries() {
+        let pfx = lib
+            .join("steamapps")
+            .join("compatdata")
+            .join(&app_dir)
+            .join("pfx");
+        if pfx.is_dir() {
+            return pfx.to_str().map(ToOwned::to_owned);
+        }
+    }
+    None
+}
+
+fn discover_steam_libraries() -> Vec<PathBuf> {
     let mut steam_roots = Vec::new();
     if let Some(client_root) =
         env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH").filter(|v| !v.is_empty())
@@ -56,19 +95,7 @@ pub fn discover_sniper_run() -> Option<String> {
             }
         }
     }
-
-    for lib in libraries {
-        let candidate = lib
-            .join("steamapps")
-            .join("common")
-            .join("SteamLinuxRuntime_sniper")
-            .join("run");
-        if candidate.is_file() {
-            return candidate.to_str().map(ToOwned::to_owned);
-        }
-    }
-
-    None
+    libraries
 }
 
 /// Initializes a Steam Proton prefix if needed, then installs any `plan.launch.deps` verbs
@@ -146,7 +173,12 @@ pub fn sync_missing_prefix_deps(
     Ok(missing)
 }
 
-fn ensure_proton_prefix_initialized(
+/// Initializes a Steam Proton prefix (`pfx/` + `version`) if it does not exist yet.
+///
+/// # Errors
+///
+/// Returns [`EngineError`] if spawning Proton fails or exits non-zero.
+pub fn ensure_proton_prefix_initialized(
     compat_data_path: &Path,
     plan: &SteamCompatPlan,
 ) -> Result<(), EngineError> {

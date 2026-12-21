@@ -32,7 +32,10 @@ pub use saves::{
     SaveMountAction, default_ludusavi_backup_dir, default_saves_dir, run_ludusavi_backup,
     run_ludusavi_restore, snapshot_game_saves, sync_save_mounts,
 };
-pub use steam_compat::{discover_sniper_run, sync_missing_prefix_deps};
+pub use steam_compat::{
+    discover_sniper_run, discover_steam_compatdata_prefix, ensure_proton_prefix_initialized,
+    sync_missing_prefix_deps,
+};
 
 /// Errors produced by `rigg-engine`.
 #[derive(Debug, Error)]

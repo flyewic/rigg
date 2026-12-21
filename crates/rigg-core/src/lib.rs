@@ -33,7 +33,7 @@ pub use plan::{
 };
 pub use saves::{
     PlannedSaveMount, append_pressure_vessel_rw, expand_save_prefix_path, has_path_traversal,
-    plan_save_mounts,
+    plan_save_mounts, sanitize_save_slug,
 };
 pub use steam_compat::{
     SteamCompatError, SteamCompatPlan, SteamCompatRequest, build_steam_compat_plan,

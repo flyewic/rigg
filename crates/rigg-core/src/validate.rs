@@ -95,6 +95,9 @@ pub enum ValidationError {
         /// Invalid save path specification.
         path: String,
     },
+    /// `saves_dir` contains a colon (`:`), which breaks `PRESSURE_VESSEL_FILESYSTEMS_RW`.
+    #[error("`saves_dir` (`{0}`) must not contain `:`")]
+    InvalidSavesDir(String),
 }
 
 /// Validates `config` in [`ValidationMode::Full`], returning all discovered [`ValidationError`]s.
@@ -184,6 +187,11 @@ fn validate_tools(config: &Config, errors: &mut Vec<ValidationError>) {
         {
             errors.push(ValidationError::EmptyField(name.to_owned()));
         }
+    }
+    if let Some(dir) = config.saves_dir.as_deref()
+        && dir.contains(':')
+    {
+        errors.push(ValidationError::InvalidSavesDir(dir.to_owned()));
     }
 }
 
@@ -276,7 +284,7 @@ fn validate_games(config: &Config, check_refs: bool, errors: &mut Vec<Validation
             }
         }
 
-        for save_path in &game.saves {
+        for save_path in game.saves_slice() {
             if save_path.trim().is_empty() || crate::saves::has_path_traversal(save_path) {
                 errors.push(ValidationError::InvalidSavePath {
                     game: game_name.clone(),

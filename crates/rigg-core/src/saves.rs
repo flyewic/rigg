@@ -73,15 +73,35 @@ pub fn expand_save_prefix_path(wineprefix: &str, spec: &str) -> String {
     }
 }
 
-/// Resolves all declared `specs` into [`PlannedSaveMount`] entries under `<saves_dir>/<game_slug>/`.
+/// Sanitizes a game name into a safe, deterministic directory slug under `saves_dir`.
+#[must_use]
+pub fn sanitize_save_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "game".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Resolves all declared `specs` into [`PlannedSaveMount`] entries under `<saves_dir>/<slug>/`.
 #[must_use]
 pub fn plan_save_mounts(
     saves_dir: &str,
-    game_slug: &str,
+    game_name: &str,
     wineprefix: &str,
     specs: &[String],
 ) -> Vec<PlannedSaveMount> {
     let base = saves_dir.trim_end_matches('/');
+    let slug = sanitize_save_slug(game_name);
     let mut mounts = Vec::with_capacity(specs.len());
 
     for (idx, spec) in specs.iter().enumerate() {
@@ -91,7 +111,7 @@ pub fn plan_save_mounts(
         }
         let prefix_path = expand_save_prefix_path(wineprefix, trimmed);
         let leaf = sanitize_slot_leaf(trimmed);
-        let external_path = format!("{base}/{game_slug}/{idx}-{leaf}");
+        let external_path = format!("{base}/{slug}/{idx}-{leaf}");
         mounts.push(PlannedSaveMount {
             spec: trimmed.to_owned(),
             prefix_path,

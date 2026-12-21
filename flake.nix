@@ -220,10 +220,13 @@
                 system.stateVersion = "25.05";
                 programs.gamescope = {
                   enable = true;
-                  capSysNice = true;
+                  capSysNice = false;
                 };
                 programs.rigg = {
                   enable = true;
+                  enableBuiltInFixes = true;
+                  savesDir = "/var/games/saves";
+                  ludusaviPackage = pkgs.ludusavi;
                   display = {
                     width = 2560;
                     height = 1440;
@@ -232,10 +235,17 @@
                   };
                   defaultProfiles = [ "base" ];
                   profiles.base.systemdScope = true;
-                  games.cs2 = {
-                    steamAppId = 730;
-                    runner = "native";
-                    profiles = [ "base" ];
+                  games = {
+                    cs2 = {
+                      steamAppId = 730;
+                      runner = "native";
+                      profiles = [ "base" ];
+                    };
+                    # Partial override of a built-in fix must preserve built-in deps and saves.
+                    elden-ring = {
+                      profiles = [ "base" ];
+                      saveBackup = true;
+                    };
                   };
                 };
               }
@@ -257,6 +267,7 @@
                 };
                 config.programs.rigg = {
                   enable = true;
+                  linkSteamCompatTools = true;
                   # Cross-layer reference to a profile/runner defined in NixOS:
                   defaultProfiles = [ "base" ];
                   defaultRunner = "ge";
@@ -264,6 +275,7 @@
                     steamAppId = 1245620;
                     profiles = [ "hdr" ];
                     deps = [ "vcrun2022" ];
+                    saves = [ "<appdata>/EldenRing" ];
                   };
                 };
               }
@@ -275,7 +287,18 @@
             ${pkgs.lib.getExe rigg} validate ${sampleConfig}
             touch $out
           '';
-          nixos-module = nixosTest.config.environment.etc."rigg/config.json".source;
+          nixos-module = pkgs.runCommand "rigg-nixos-module-check" { } ''
+            cfg=${nixosTest.config.environment.etc."rigg/config.json".source}
+            ${pkgs.lib.getExe pkgs.jq} -e '
+              .saves_dir == "/var/games/saves"
+              and (.tools.gamescope | type == "string" and endswith("/bin/gamescope"))
+              and (.tools.ludusavi | type == "string" and endswith("/bin/ludusavi"))
+              and (.games."elden-ring".deps | index("vcrun2022") != null)
+              and (.games."elden-ring".saves | index("<appdata>/EldenRing") != null)
+              and .games."elden-ring".save_backup == true
+            ' "$cfg" > /dev/null
+            cp "$cfg" $out
+          '';
           hjem-module = hjemEval.config.xdg.config.files."rigg/nix.json".source;
           cargo-clippy = c.devCraneLib.cargoClippy (
             c.commonArgs

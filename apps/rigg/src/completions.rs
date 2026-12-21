@@ -12,6 +12,8 @@ const BASH: &str = r#"_rigg_completions() {
         COMPREPLY=( $(compgen -W "list show apply lookup" -- "$cur") )
     elif [[ "${COMP_WORDS[1]}" == "saves" && ${COMP_CWORD} -eq 2 ]]; then
         COMPREPLY=( $(compgen -W "list link snapshot backup restore" -- "$cur") )
+    elif [[ "${COMP_WORDS[1]}" == "logs" && "$cur" == -* ]]; then
+        COMPREPLY=( $(compgen -W "-l --list --path -n --lines --help" -- "$cur") )
     elif [[ "${COMP_WORDS[1]}" == "completions" && ${COMP_CWORD} -eq 2 ]]; then
         COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
     elif [[ "${COMP_WORDS[1]}" == "explain" && "$cur" == -* ]]; then
@@ -40,6 +42,7 @@ _rigg() {
     _arguments -C \
         '(-h --help)'{-h,--help}'[Print usage information]' \
         '(-V --version)'{-V,--version}'[Print version]' \
+        '--skill[Print agent skill manual]' \
         '1:command:->cmds' \
         '*::arg:->args'
 
@@ -81,7 +84,7 @@ _rigg() {
                         'catalog:List curated winetricks verbs'
                         'pick:Open fzf picker for a game'
                     )
-                    _arguments '1:deps command:((${deps_cmds}))' '(-i --install)'{-i,--install}'[Install immediately]'
+                    _describe 'deps command' deps_cmds
                     ;;
                 fixes)
                     local -a fixes_cmds
@@ -91,7 +94,10 @@ _rigg() {
                         'apply:Apply a built-in fix to overrides.toml'
                         'lookup:Look up fixes from Lutris API on demand'
                     )
-                    _arguments '1:fixes command:((${fixes_cmds}))' '--as=[Game name in overrides.toml]:game:' '--apply=[Apply Lutris fix as game]:game:'
+                    _describe 'fixes command' fixes_cmds
+                    ;;
+                logs)
+                    _arguments '(-l --list)'{-l,--list}'[List recorded logs]' '--path[Print latest log path]' '(-n --lines)'{-n,--lines}'[Show last N lines]:lines:'
                     ;;
                 saves)
                     local -a saves_cmds
@@ -102,7 +108,7 @@ _rigg() {
                         'backup:Back up saves with ludusavi'
                         'restore:Restore saves with ludusavi'
                     )
-                    _arguments '1:saves command:((${saves_cmds}))'
+                    _describe 'saves command' saves_cmds
                     ;;
                 completions)
                     _values 'shell' bash zsh fish
@@ -135,8 +141,9 @@ complete -c rigg -n "__fish_use_subcommand" -f -a "exec" -d "Run a companion or 
 complete -c rigg -n "__fish_use_subcommand" -f -a "deps" -d "Manage winetricks deps via fzf or CLI"
 complete -c rigg -n "__fish_use_subcommand" -f -a "fixes" -d "Browse, apply, or look up game fixes (built-in & Lutris)"
 complete -c rigg -n "__fish_seen_subcommand_from fixes; and not __fish_seen_subcommand_from list show apply lookup" -f -a "list show apply lookup"
-complete -c rigg -n "__fish_seen_subcommand_from fixes" -l as -r -d "Target game name in overrides.toml"
-complete -c rigg -n "__fish_seen_subcommand_from fixes" -l apply -r -d "Apply Lutris fix as game name"
+complete -c rigg -n "__fish_seen_subcommand_from fixes; and __fish_seen_subcommand_from apply" -l as -r -d "Target game name in overrides.toml"
+complete -c rigg -n "__fish_seen_subcommand_from fixes; and __fish_seen_subcommand_from lookup" -l apply -r -d "Apply Lutris fix as game name"
+complete -c rigg -n "__fish_use_subcommand" -l skill -d "Print agent skill manual"
 complete -c rigg -n "__fish_use_subcommand" -f -a "logs" -d "Inspect per-run captured game logs"
 complete -c rigg -n "__fish_seen_subcommand_from logs" -s l -l list -d "List recorded logs for a game"
 complete -c rigg -n "__fish_seen_subcommand_from logs" -l path -d "Print path to latest log file"

@@ -6,7 +6,8 @@
 
 - Installs `programs.rigg.package` into `environment.systemPackages`.
 - Generates and build-time validates `/etc/rigg/config.json`.
-- Bakes Nix store paths for `systemd-run`, `gamemoderun` (when `programs.gamemode.enable = true`), `gamescope` (`${config.security.wrapperDir}/gamescope` when `capSysNice = true`, or leaves it to `PATH` so NixOS's wrapped `gamescope` is used), plus optional `mangohudPackage`, `umuPackage`, `winetricksPackage`, and `fzfPackage`.
+- Bakes Nix store paths for `systemd-run`, `gamemoderun` (when `programs.gamemode.enable = true`), `gamescope` (`${config.security.wrapperDir}/gamescope` when `capSysNice = true`, or `${config.programs.gamescope.package}/bin/gamescope` when `programs.gamescope.enable = true`), plus optional `mangohudPackage`, `umuPackage`, `winetricksPackage`, `fzfPackage`, and `ludusaviPackage`.
+- Supports `savesDir` (base directory for external save symlinks, snapshots, and `ludusavi` backups) and `enableBuiltInFixes = true` (merges committed `fixes/*.toml` recipes as lowest-precedence defaults without wiping built-in `deps`/`saves` on partial user overrides).
 - When `programs.steam.enable = true`, wires `rigg-compat` (`enableSteamCompatTool = true`) and Steam-compatible runners (`wireSteamCompatTools = true`) into `programs.steam.extraCompatPackages`.
 
 ## Hjem Module (`rigg.hjemModules.default`)
@@ -46,6 +47,9 @@ Per-game rules under `games.<name>` accept all profile fields inline plus:
 | `umuId` | `umu_id` | `GAMEID` for `umu-protonfixes` (e.g. `"umu-1245620"`) |
 | `profiles` | `profiles` | Named profiles enabled for this game |
 | `companions` | `companions` | Map of companion apps (`exe`, `args`, `workingDir`, `autoStart`, `inPrefix`, `delayMs`, `killOnExit`, `env`) |
+| `saves` | `saves` | Prefix-relative savegame directories symlinked into `savesDir` (e.g. `["<appdata>/EldenRing"]`; `[]` clears lower layers) |
+| `saveBackup` | `save_backup` | Automatically run `ludusavi backup` after the game exits |
+| `ludusaviName` | `ludusavi_name` | Explicit game title passed to `ludusavi` (defaults to game key or built-in recipe `name`) |
 
 ## Fast Local Iteration (`overrides.toml` -> Nix)
 

@@ -173,6 +173,8 @@ pub struct LaunchPlan {
     pub ludusavi_name: Option<String>,
     /// Matched game key from `config.games`, if any.
     pub matched_game: Option<String>,
+    /// Derived human/executable label used for systemd scope naming and run logs.
+    pub scope_label: String,
     /// Final ordered list of active profile names.
     pub active_profiles: Vec<String>,
     /// Provenance entries for `rigg explain`.
@@ -240,11 +242,6 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
         );
     }
 
-    let companions = matched_game
-        .as_deref()
-        .and_then(|name| config.games.get(name))
-        .map_or_default(|game| plan_auto_companions(config, game, &effective));
-
     let (save_mounts, save_backup, ludusavi_name) = resolve_save_settings(
         config,
         req.default_saves_dir.as_deref(),
@@ -253,19 +250,25 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
         &mut provenance,
     );
 
+    let companions = matched_game
+        .as_deref()
+        .and_then(|name| config.games.get(name))
+        .map_or_default(|game| plan_auto_companions(config, game, &effective));
+
     let scope_label = req
         .scope_name_override
         .as_deref()
         .or(matched_game.as_deref())
         .unwrap_or_else(|| {
             basename(extract_steam_wrapped_exe(&req.command).unwrap_or(&target_program))
-        });
+        })
+        .to_owned();
 
     command_line = wrap_pipeline(
         config,
         &mut effective,
         command_line,
-        scope_label,
+        &scope_label,
         req.scope_id.as_deref(),
         &mut provenance,
     );
@@ -290,6 +293,7 @@ pub fn build_launch_plan(config: &Config, req: &PlanRequest) -> Result<LaunchPla
         save_backup,
         ludusavi_name,
         matched_game,
+        scope_label,
         active_profiles,
         provenance: provenance.into_values().collect(),
     })
@@ -357,6 +361,7 @@ pub fn build_exec_plan(
             &mut effective,
             &mut provenance,
         )?;
+        apply_exec_save_rw(config, req, game, &mut effective, &mut provenance);
     } else if let Some(prefix) = &game.prefix {
         set_env_with_provenance(
             &mut effective,
@@ -399,9 +404,42 @@ pub fn build_exec_plan(
         save_backup: false,
         ludusavi_name: None,
         matched_game: Some(game_name.to_owned()),
+        scope_label: game_name.to_owned(),
         active_profiles,
         provenance: provenance.into_values().collect(),
     })
+}
+
+fn apply_exec_save_rw(
+    config: &Config,
+    req: &PlanRequest,
+    game: &GameConfig,
+    effective: &mut Profile,
+    provenance: &mut BTreeMap<String, ProvenanceEntry>,
+) {
+    if game.saves_slice().is_empty() {
+        return;
+    }
+    let Some(saves_dir) = config
+        .saves_dir
+        .as_deref()
+        .or(req.default_saves_dir.as_deref())
+        .filter(|dir| !dir.trim().is_empty())
+    else {
+        return;
+    };
+    let joined = append_pressure_vessel_rw(&mut effective.env, saves_dir);
+    effective
+        .unset_env
+        .retain(|k| k != "PRESSURE_VESSEL_FILESYSTEMS_RW");
+    provenance.insert(
+        "env.PRESSURE_VESSEL_FILESYSTEMS_RW".to_owned(),
+        ProvenanceEntry {
+            key: "env.PRESSURE_VESSEL_FILESYSTEMS_RW".to_owned(),
+            value: joined,
+            source: SettingSource::Derived("saves".to_owned()),
+        },
+    );
 }
 
 fn resolve_exec_target(
@@ -786,16 +824,12 @@ fn resolve_save_settings(
     let Some(wineprefix) = effective.env.get("WINEPREFIX").cloned() else {
         return (Vec::new(), save_backup, ludusavi_name);
     };
-    if game.saves.is_empty() {
+    let saves = game.saves_slice();
+    if saves.is_empty() {
         return (Vec::new(), save_backup, ludusavi_name);
     }
 
-    let mounts = plan_save_mounts(
-        saves_dir,
-        &sanitize_unit_slug(game_name),
-        &wineprefix,
-        &game.saves,
-    );
+    let mounts = plan_save_mounts(saves_dir, game_name, &wineprefix, saves);
     if !mounts.is_empty() {
         let joined = append_pressure_vessel_rw(&mut effective.env, saves_dir);
         effective
@@ -1468,7 +1502,7 @@ mod tests {
                 exe: Some("/var/games/elden/eldenring.exe".into()),
                 runner: Some("ge".into()),
                 prefix: Some("/var/games/prefixes/elden-ring".into()),
-                saves: vec!["<appdata>/EldenRing".into()],
+                saves: Some(vec!["<appdata>/EldenRing".into()]),
                 save_backup: Some(true),
                 ludusavi_name: Some("ELDEN RING".into()),
                 ..GameConfig::default()

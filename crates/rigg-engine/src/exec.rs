@@ -1,5 +1,6 @@
 //! Process execution, signal forwarding, process-group companion teardown, and hooks.
 
+use std::env;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
@@ -119,10 +120,6 @@ pub fn execute_plan_with_log(
 
     let wait_result = wait_with_signal_forwarding(&mut main_child);
 
-    for handle in tee_threads {
-        drop(handle.join());
-    }
-
     if let Ok(mut guard) = state.0.lock() {
         guard.exited = true;
     }
@@ -138,6 +135,10 @@ pub fn execute_plan_with_log(
     } else {
         Vec::new()
     };
+
+    // Wait briefly for stdout/stderr tee threads to drain, but never hang indefinitely
+    // if a detached grandchild (e.g. wineserver or pressure-vessel) inherited the pipe FDs.
+    drain_tee_threads(tee_threads, Duration::from_millis(500));
 
     let post_hook_errors = run_post_hooks(&plan.post_hooks, plan);
 
@@ -168,12 +169,27 @@ fn build_main_command(plan: &LaunchPlan, log_path: Option<&Path>, pipe_stdio: bo
         cmd.env_remove(key);
     }
     cmd.envs(&plan.env);
+    if let Some(plan_rw) = plan.env.get("PRESSURE_VESSEL_FILESYSTEMS_RW")
+        && let Ok(host_rw) = env::var("PRESSURE_VESSEL_FILESYSTEMS_RW")
+        && !host_rw.trim().is_empty()
+    {
+        let mut merged: Vec<&str> = host_rw.split(':').filter(|part| !part.is_empty()).collect();
+        for part in plan_rw.split(':').filter(|part| !part.is_empty()) {
+            if !merged.contains(&part) {
+                merged.push(part);
+            }
+        }
+        cmd.env("PRESSURE_VESSEL_FILESYSTEMS_RW", merged.join(":"));
+    }
     if let Some(path) = log_path
         && plan.env.get("PROTON_LOG").is_some_and(|v| v == "1")
         && !plan.env.contains_key("PROTON_LOG_DIR")
+        && env::var_os("PROTON_LOG_DIR").is_none()
         && let Some(dir) = path.parent()
     {
-        cmd.env("PROTON_LOG_DIR", dir);
+        let proton_dir = dir.join("proton");
+        drop(std::fs::create_dir_all(&proton_dir));
+        cmd.env("PROTON_LOG_DIR", proton_dir);
     }
     if pipe_stdio {
         cmd.stdout(Stdio::piped());
@@ -185,24 +201,43 @@ fn build_main_command(plan: &LaunchPlan, log_path: Option<&Path>, pipe_stdio: bo
 fn spawn_tee_threads(
     main_child: &mut Child,
     log_writer: Option<&Arc<Mutex<File>>>,
-) -> Vec<thread::JoinHandle<()>> {
+) -> Vec<(thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>)> {
     let mut handles = Vec::new();
     let Some(writer) = log_writer else {
         return handles;
     };
     if let Some(stdout) = main_child.stdout.take() {
         let log_ref = Arc::clone(writer);
-        handles.push(thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
             tee_stream(stdout, io::stdout(), &log_ref);
-        }));
+            let _ = tx.send(()).ok();
+        });
+        handles.push((handle, rx));
     }
     if let Some(stderr) = main_child.stderr.take() {
         let log_ref = Arc::clone(writer);
-        handles.push(thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
             tee_stream(stderr, io::stderr(), &log_ref);
-        }));
+            let _ = tx.send(()).ok();
+        });
+        handles.push((handle, rx));
     }
     handles
+}
+
+fn drain_tee_threads(
+    threads: Vec<(thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>)>,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    for (handle, rx) in threads {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if rx.recv_timeout(remaining).is_ok() {
+            drop(handle.join());
+        }
+    }
 }
 
 fn open_log_file(path: &Path, plan: &LaunchPlan) -> Option<Arc<Mutex<File>>> {
@@ -489,7 +524,7 @@ pub fn spawn_shell(plan: &LaunchPlan, command: &[String]) -> Result<i32, EngineE
     {
         (first.clone(), rest.to_vec())
     } else {
-        let shell = std::env::var("SHELL")
+        let shell = env::var("SHELL")
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/bin/sh".to_owned());
@@ -541,6 +576,7 @@ mod tests {
             save_backup: false,
             ludusavi_name: None,
             matched_game: None,
+            scope_label: "sh".into(),
             active_profiles: Vec::new(),
             provenance: Vec::new(),
         };

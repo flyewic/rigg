@@ -10,13 +10,18 @@
   - `plan.rs`: Profile/game resolution, provenance tracking, fixed-order wrapper pipeline (`systemd-run` -> `gamemoderun` -> `gamescope` -> `mangohud` -> `umu-run`), and `build_exec_plan` for on-demand in-prefix/native tools.
   - `steam_compat.rs`: Steam Play compatibility tool (`compatibilitytools.d`) planner supporting Sniper runtime, utility verbs (`runinprefix`, `getcompatpath`, `destroy`), and `runner = "native"`.
   - `deps.rs`: Curated winetricks verb catalog and lossless `toml_edit` helpers (`TableLike`) for `overrides.toml`.
+  - `fixes.rs`: Embedded built-in `fixes/*.toml` recipes, lossless `apply_fix_toml`, and pure Lutris API JSON parsers.
+  - `saves.rs`: Savegame placeholder expansion (`<appdata>`, `<documents>`, etc.), `sanitize_save_slug`, `plan_save_mounts`, and `PRESSURE_VESSEL_FILESYSTEMS_RW` wiring.
   - `export.rs`: Pure Nix attrset exporter (`rigg export-nix`) with camelCase Nix option names and reserved-keyword quoting.
 - `crates/rigg-engine`: Filesystem and process orchestration.
   - `config_loader.rs`: XDG + env config discovery, dangling-symlink-safe layered loading.
-  - `exec.rs`: Process execution, `SIGTERM`/`SIGINT` forwarding, `Condvar`-synchronized delayed companion spawning, process-group (`CommandExt::process_group(0)` + `rustix` `SIGTERM` -> `SIGKILL`) teardown, hooks with resolved env, `rigg ps`/`kill`, and `rigg shell`.
+  - `exec.rs`: Process execution, stdout/stderr log teeing (with bounded post-exit drain and isolated `PROTON_LOG_DIR`), `SIGTERM`/`SIGINT` forwarding, `Condvar`-synchronized delayed companion spawning, process-group (`CommandExt::process_group(0)` + `rustix` `SIGTERM` -> `SIGKILL`) teardown, hooks with resolved env, `rigg ps`/`kill`, and `rigg shell`.
   - `deps.rs`: `fzf` picker, atomic `overrides.toml` writes, and Proton-aware `winetricks` execution (`umu-run`, `ProtonSniper`, or `Plain`).
-  - `steam_compat.rs`: `SteamLinuxRuntime_sniper` discovery (including `libraryfolders.vdf` and nested pressure-vessel detection), first-launch Proton prefix initialization, and `.rigg-deps` marker caching.
-- `apps/rigg`: Thin CLI binary (hand-rolled arg parser, Bash/Zsh/Fish completions).
+  - `fixes.rs`: Atomic `overrides.toml` fix application and live Lutris API lookups (`ureq` with `ring` + `PlatformVerifier`).
+  - `logs.rs`: Per-run log file allocation, pruning (last 10 runs), and listing under `$XDG_STATE_HOME/rigg/logs/<slug>/`.
+  - `saves.rs`: Safe external savegame symlink sync/migration (staged cross-FS copy + conflict backup), CoW snapshots (`cp -a --reflink=auto -T`), and `ludusavi` backup/restore.
+  - `steam_compat.rs`: `SteamLinuxRuntime_sniper` and `compatdata/<appid>/pfx` discovery (via `libraryfolders.vdf`), first-launch Proton prefix initialization, and `.rigg-deps` marker caching.
+- `apps/rigg`: Thin CLI binary (hand-rolled arg parser, Bash/Zsh/Fish completions, `rigg --skill` manual).
 - `nix/`: NixOS (`nixos-module.nix`), Hjem (`hjem-module.nix`), and shared option definitions (`options.nix`).
 - `fixes/`: Git-tracked declarative game fix recipes (`fixes/<slug>.toml`) with notes and upstream sources (ProtonDB, Lutris, PCGamingWiki, `umu-protonfixes`).
 - `xtask`: Repo verification (`check`, `deps`, `fixes`).

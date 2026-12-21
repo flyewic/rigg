@@ -113,7 +113,7 @@ pub fn list_game_logs(base_dir: &Path, game_label: &str) -> Result<Vec<PathBuf>,
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("log") {
+        if is_rigg_run_log(&path) {
             files.push(path);
         }
     }
@@ -131,6 +131,22 @@ pub fn latest_game_log(base_dir: &Path, game_label: &str) -> Result<Option<PathB
     Ok(list_game_logs(base_dir, game_label)?.into_iter().next())
 }
 
+fn is_rigg_run_log(path: &Path) -> bool {
+    if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("log") {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some((ts, pid)) = stem.split_once('-') else {
+        return false;
+    };
+    !ts.is_empty()
+        && !pid.is_empty()
+        && ts.bytes().all(|b| b.is_ascii_digit())
+        && pid.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn prune_old_logs(game_dir: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(game_dir) else {
         return;
@@ -138,7 +154,7 @@ fn prune_old_logs(game_dir: &Path, keep: usize) {
     let mut files: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("log"))
+        .filter(|p| is_rigg_run_log(p))
         .collect();
     files.sort();
     files.reverse();

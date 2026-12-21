@@ -20,7 +20,7 @@ Configuration is loaded and merged in ascending precedence order:
 Merge semantics:
 - Maps (`runners`, `profiles`, `games`, `companions`, `env`) merge key-by-key so partial overlays never wipe unrelated fields.
 - `env` and `unset_env` reconcile across layers: setting a variable in a higher layer clears it from `unset_env` and vice versa.
-- Replaceable lists (`default_profiles`, `game.profiles`, `game.args`, `companion.args`) use `Option<Vec<String>>` so setting `[]` explicitly clears lower layers while omitting the field inherits.
+- Replaceable lists (`default_profiles`, `game.profiles`, `game.args`, `game.saves`, `companion.args`) use `Option<Vec<String>>` so setting `[]` explicitly clears lower layers while omitting the field inherits.
 - Absent config files are skipped; dangling symlinks and permission errors fail loudly.
 
 ## Wrapper Pipeline Order
@@ -36,13 +36,15 @@ systemd-run --user --scope --quiet --collect
           -> target command
 ```
 
-## Process Lifecycle & Companions
+## Process Lifecycle, Saves, Logs & Companions
 
-When `rigg-engine::execute_plan` runs:
-1. `pre_hooks` execute via `sh -c` with the game's resolved `env`, `unset_env`, and `working_dir`.
-2. The main command spawns.
-3. `autoStart` companions spawn immediately (`delay_ms = 0`) or via a `Mutex` + `Condvar` waiter thread (eliminating TOCTOU races and waking immediately if the game exits early).
-4. `kill_on_exit` companions are isolated into their own process group via `CommandExt::process_group(0)`.
-5. `SIGTERM` and `SIGINT` are caught and forwarded to the main process so teardown still runs on Steam Stop or `Ctrl-C`.
-6. On exit, `kill_on_exit` companion process groups receive `SIGTERM`, get a brief grace period, then escalate to `SIGKILL` (preventing orphaned `umu-run`/`sniper`/`wine`/`trainer.exe` trees).
-7. `post_hooks` always run, even if the main process failed to spawn or exited non-zero.
+When `rigg` launches a game:
+1. In Steam compat mode, if the game has `deps` or `saves`, `ensure_proton_prefix_initialized` initializes `pfx/` and `sync_missing_prefix_deps` installs any missing verbs (cached in `.rigg-deps`).
+2. External save mounts (`saves`) are synced from the prefix to `<saves_dir>/<slug>/` (migrating existing saves atomically or backing up conflicts, and merging `saves_dir` into `PRESSURE_VESSEL_FILESYSTEMS_RW`).
+3. `pre_hooks` execute via `sh -c` with the game's resolved `env`, `unset_env`, and `working_dir`.
+4. The main command spawns with stdout/stderr teed into `$XDG_STATE_HOME/rigg/logs/<scope_label>/<timestamp>-<pid>.log` (pruned to 10 runs; when `PROTON_LOG=1`, `PROTON_LOG_DIR` defaults to `<game>/proton/`).
+5. `autoStart` companions spawn immediately (`delay_ms = 0`) or via a `Mutex` + `Condvar` waiter thread (eliminating TOCTOU races and waking immediately if the game exits early).
+6. `kill_on_exit` companions are isolated into their own process group via `CommandExt::process_group(0)`.
+7. `SIGTERM` and `SIGINT` are caught and forwarded to the main process so teardown still runs on Steam Stop or `Ctrl-C`.
+8. On exit, `kill_on_exit` companion process groups receive `SIGTERM`, get a brief grace period, then escalate to `SIGKILL` (preventing orphaned `umu-run`/`sniper`/`wine`/`trainer.exe` trees), and log tee threads drain with a bounded grace timeout so detached grandchildren (`wineserver`) never block exit.
+9. `post_hooks` always run, even if the main process failed to spawn or exited non-zero, followed by optional post-exit `ludusavi backup` when `save_backup = true`.

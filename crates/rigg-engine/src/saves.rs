@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rigg_core::PlannedSaveMount;
+use rigg_core::{PlannedSaveMount, sanitize_save_slug};
 
 use crate::EngineError;
 
@@ -94,13 +94,17 @@ fn sync_single_mount(mount: &PlannedSaveMount) -> Result<SaveMountAction, Engine
             }
         }
         Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(EngineError::ToolFailed {
+                    tool: "saves".to_owned(),
+                    detail: format!(
+                        "`{}` is a regular file, not a directory; declare its parent directory in `saves` instead",
+                        prefix_path.display()
+                    ),
+                });
+            }
             if is_dir_empty(external_path)? {
-                let kind = if meta.is_dir() {
-                    EntryKind::Dir
-                } else {
-                    EntryKind::File
-                };
-                move_entry_into_external(prefix_path, external_path, kind)?;
+                move_dir_into_external(prefix_path, external_path)?;
                 create_symlink(external_path, prefix_path)?;
                 Ok(SaveMountAction::MigratedAndLinked)
             } else {
@@ -132,8 +136,9 @@ fn sync_single_mount(mount: &PlannedSaveMount) -> Result<SaveMountAction, Engine
 /// # Errors
 ///
 /// Returns [`EngineError`] if the game's save directory does not exist or `cp` fails.
-pub fn snapshot_game_saves(saves_dir: &str, game_slug: &str) -> Result<PathBuf, EngineError> {
-    let source_dir = Path::new(saves_dir).join(game_slug);
+pub fn snapshot_game_saves(saves_dir: &str, game_name: &str) -> Result<PathBuf, EngineError> {
+    let slug = sanitize_save_slug(game_name);
+    let source_dir = Path::new(saves_dir).join(&slug);
     if !source_dir.exists() {
         return Err(EngineError::ToolFailed {
             tool: "saves".to_owned(),
@@ -141,18 +146,24 @@ pub fn snapshot_game_saves(saves_dir: &str, game_slug: &str) -> Result<PathBuf, 
         });
     }
 
-    let snap_parent = Path::new(saves_dir).join(".snapshots").join(game_slug);
+    let snap_parent = Path::new(saves_dir).join(".snapshots").join(&slug);
     fs::create_dir_all(&snap_parent).map_err(|source| EngineError::WriteConfig {
         path: snap_parent.clone(),
         source,
     })?;
 
-    let stamp = unix_timestamp_string();
-    let dest_dir = snap_parent.join(stamp);
+    let base_stamp = unix_timestamp_string();
+    let mut dest_dir = snap_parent.join(&base_stamp);
+    let mut seq = 1_u32;
+    while dest_dir.exists() {
+        dest_dir = snap_parent.join(format!("{base_stamp}-{seq}"));
+        seq += 1;
+    }
 
     let output = Command::new("cp")
         .arg("-a")
         .arg("--reflink=auto")
+        .arg("-T")
         .arg(&source_dir)
         .arg(&dest_dir)
         .output()
@@ -198,9 +209,8 @@ pub fn run_ludusavi_restore(
     ludusavi_bin: &str,
     game_title: &str,
     backup_dir: &Path,
-    wineprefix: Option<&str>,
 ) -> Result<(), EngineError> {
-    run_ludusavi_subcommand(ludusavi_bin, "restore", game_title, backup_dir, wineprefix)
+    run_ludusavi_subcommand(ludusavi_bin, "restore", game_title, backup_dir, None)
 }
 
 fn run_ludusavi_subcommand(
@@ -215,12 +225,13 @@ fn run_ludusavi_subcommand(
         .arg("--force")
         .arg("--path")
         .arg(backup_dir);
-    if let Some(pfx) = wineprefix
+    if subcommand == "backup"
+        && let Some(pfx) = wineprefix
         && !pfx.trim().is_empty()
     {
         cmd.arg("--wine-prefix").arg(pfx);
     }
-    cmd.arg(game_title);
+    cmd.arg("--").arg(game_title);
 
     let status = cmd.status().map_err(|source| EngineError::ToolFailed {
         tool: ludusavi_bin.to_owned(),
@@ -252,52 +263,44 @@ fn is_dir_empty(path: &Path) -> Result<bool, EngineError> {
     Ok(entries.next().is_none())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EntryKind {
-    Dir,
-    File,
-}
-
-fn move_entry_into_external(
-    prefix_path: &Path,
-    external_path: &Path,
-    kind: EntryKind,
-) -> Result<(), EngineError> {
-    if kind == EntryKind::Dir {
-        // Remove the empty external dir first so a same-FS rename works atomically.
-        fs::remove_dir(external_path).map_err(|source| EngineError::WriteConfig {
-            path: external_path.to_path_buf(),
-            source,
-        })?;
-        if fs::rename(prefix_path, external_path).is_ok() {
-            return Ok(());
-        }
-        // Cross-filesystem fallback: recreate external_path, copy recursively, remove prefix_path.
-        fs::create_dir_all(external_path).map_err(|source| EngineError::WriteConfig {
-            path: external_path.to_path_buf(),
-            source,
-        })?;
-        copy_dir_recursive(prefix_path, external_path)?;
-        fs::remove_dir_all(prefix_path).map_err(|source| EngineError::WriteConfig {
-            path: prefix_path.to_path_buf(),
-            source,
-        })?;
-        Ok(())
-    } else {
-        let file_name = prefix_path
-            .file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new("save"));
-        let dest = external_path.join(file_name);
-        if fs::rename(prefix_path, &dest).is_err() {
-            fs::copy(prefix_path, &dest)
-                .map_err(|source| EngineError::WriteConfig { path: dest, source })?;
-            fs::remove_file(prefix_path).map_err(|source| EngineError::WriteConfig {
-                path: prefix_path.to_path_buf(),
-                source,
-            })?;
-        }
-        Ok(())
+fn move_dir_into_external(prefix_path: &Path, external_path: &Path) -> Result<(), EngineError> {
+    // Remove the empty external dir first so a same-FS rename works atomically.
+    fs::remove_dir(external_path).map_err(|source| EngineError::WriteConfig {
+        path: external_path.to_path_buf(),
+        source,
+    })?;
+    if fs::rename(prefix_path, external_path).is_ok() {
+        return Ok(());
     }
+
+    // Cross-filesystem fallback: stage into a sibling directory and rename atomically on success
+    // so a mid-copy failure never leaves a half-populated `external_path`.
+    let name = external_path
+        .file_name()
+        .map_or_else(|| "save".to_owned(), |n| n.to_string_lossy().into_owned());
+    let staging =
+        external_path.with_file_name(format!("{name}.rigg-migrating.{}", std::process::id()));
+    fs::create_dir_all(&staging).map_err(|source| EngineError::WriteConfig {
+        path: staging.clone(),
+        source,
+    })?;
+
+    if let Err(err) = copy_dir_recursive(prefix_path, &staging) {
+        drop(fs::remove_dir_all(&staging));
+        return Err(err);
+    }
+    if let Err(source) = fs::rename(&staging, external_path) {
+        drop(fs::remove_dir_all(&staging));
+        return Err(EngineError::WriteConfig {
+            path: external_path.to_path_buf(),
+            source,
+        });
+    }
+    fs::remove_dir_all(prefix_path).map_err(|source| EngineError::WriteConfig {
+        path: prefix_path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), EngineError> {

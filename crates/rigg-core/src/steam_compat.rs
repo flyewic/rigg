@@ -275,6 +275,7 @@ fn plan_utility_proton_verb(
             save_mounts: Vec::new(),
             save_backup: false,
             ludusavi_name: None,
+            scope_label: matched_game.clone().unwrap_or_else(|| "steam".to_owned()),
             matched_game,
             active_profiles: Vec::new(),
             provenance: Vec::new(),
@@ -296,6 +297,7 @@ fn empty_plan(matched_game: Option<String>) -> LaunchPlan {
         save_mounts: Vec::new(),
         save_backup: false,
         ludusavi_name: None,
+        scope_label: matched_game.clone().unwrap_or_else(|| "steam".to_owned()),
         matched_game,
         active_profiles: Vec::new(),
         provenance: Vec::new(),
@@ -378,7 +380,8 @@ fn apply_steam_save_mounts(
     game_name: &str,
     game: &crate::config::GameConfig,
 ) {
-    if game.saves.is_empty() || !launch.save_mounts.is_empty() {
+    let saves = game.saves_slice();
+    if saves.is_empty() || !launch.save_mounts.is_empty() {
         return;
     }
     let Some(saves_dir) = config
@@ -392,7 +395,7 @@ fn apply_steam_save_mounts(
     let Some(pfx) = launch.env.get("WINEPREFIX").cloned() else {
         return;
     };
-    launch.save_mounts = plan_save_mounts(saves_dir, game_name, &pfx, &game.saves);
+    launch.save_mounts = plan_save_mounts(saves_dir, game_name, &pfx, saves);
     if !launch.save_mounts.is_empty() {
         let joined = append_pressure_vessel_rw(&mut launch.env, saves_dir);
         launch

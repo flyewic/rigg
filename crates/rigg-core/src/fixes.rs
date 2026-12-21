@@ -54,7 +54,7 @@ impl FixRecipe {
             umu_id: self.umu_id.clone(),
             runner: self.runner.clone(),
             args: (!self.args.is_empty()).then(|| self.args.clone()),
-            saves: self.saves.clone(),
+            saves: (!self.saves.is_empty()).then(|| self.saves.clone()),
             ludusavi_name: Some(self.name.clone()),
             overrides: Profile {
                 deps: self.deps.clone(),
@@ -127,6 +127,12 @@ pub fn apply_fix_toml(
     }
     if let Some(runner) = &recipe.runner {
         entry_table.insert("runner", Item::Value(Value::from(runner.as_str())));
+    }
+    if !recipe.name.trim().is_empty() {
+        entry_table.insert(
+            "ludusavi_name",
+            Item::Value(Value::from(recipe.name.as_str())),
+        );
     }
     if !recipe.args.is_empty() {
         let mut arr = Array::new();

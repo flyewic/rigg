@@ -370,6 +370,7 @@ mod tests {
             save_backup: false,
             ludusavi_name: None,
             matched_game: Some("test".into()),
+            scope_label: "test".into(),
             active_profiles: Vec::new(),
             provenance: Vec::new(),
         };
